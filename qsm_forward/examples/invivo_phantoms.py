@@ -16,7 +16,7 @@ brain labels; with ``--upsample 1.5`` it is built on a 1.5x finer grid and ``--s
 ``simulate_acquisition`` (k-space crop to ``--voxel-size``, partial-volume references, no inverse
 crime) with ``--noise-sigma`` in the source magnitude's units instead of ``--peak-snr``.
 
-Author: Ashley Stewart (a.stewart.au@gmail.com)
+Author: Ashley Stewart
 """
 
 import argparse
