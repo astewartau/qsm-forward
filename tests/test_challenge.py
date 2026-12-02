@@ -200,3 +200,10 @@ def test_cli_values_writes_default(tmp_path):
     out = tmp_path / "v.yaml"
     assert challenge.main(["values", "-o", str(out)]) == 0
     assert "GP_L" in out.read_text()
+
+
+def test_random_sign_draws_both_ways():
+    rng = np.random.default_rng(0)
+    xs = [challenge._draw({"uniform": [0.03, 0.08], "sign": "random"}, rng) for _ in range(200)]
+    assert all(0.03 <= abs(x) <= 0.08 for x in xs)
+    assert min(xs) < 0 < max(xs)

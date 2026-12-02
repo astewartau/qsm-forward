@@ -196,7 +196,8 @@ def load_values(path: str) -> dict:
     ``action`` is one of ``keep`` (the subject's own values), ``set`` (region mean = value, ppm),
     ``offset`` (add value, ppm), ``scale`` (multiply by value), ``reference`` (region mean =
     ``reference_ppm``). ``value`` is a number or a seeded draw: ``{uniform: [lo, hi]}`` or
-    ``{normal: [mean, sd]}``. Regions not listed are kept. A file may name another with
+    ``{normal: [mean, sd]}``, optionally with ``sign: random`` (the drawn value's sign flipped with
+    probability 1/2). Regions not listed are kept. A file may name another with
     ``base: <file>`` (relative to itself, or ``shi-default``); its regions are read first and the
     file's own entries update them."""
     import yaml
@@ -227,11 +228,15 @@ def _draw(v, rng):
     if isinstance(v, dict):
         if "uniform" in v:
             lo, hi = v["uniform"]
-            return float(rng.uniform(lo, hi))
-        if "normal" in v:
+            x = float(rng.uniform(lo, hi))
+        elif "normal" in v:
             mu, sd = v["normal"]
-            return float(rng.normal(mu, sd))
-        raise ValueError(f"unknown distribution {v}")
+            x = float(rng.normal(mu, sd))
+        else:
+            raise ValueError(f"unknown distribution {v}")
+        if v.get("sign") == "random":       # e.g. a size of 0.03-0.08 ppm, either direction
+            x = x if rng.random() < 0.5 else -x
+        return x
     return float(v)
 
 

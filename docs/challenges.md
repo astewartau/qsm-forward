@@ -11,7 +11,7 @@ The answers go in a separate folder, so you can hand over the task folder on its
 
 ## 1. Install
 
-You need Python 3.8 or later and about 8 GB of free memory.
+You need Python 3.10 or later and about 8 GB of free memory.
 
 ```bash
 python -m venv qsmf
@@ -63,7 +63,8 @@ tasks/s1-seed7/
     generation.json                   every setting, the seed and file checksums
 ```
 
-A run takes about 10 minutes and uses up to about 6 GB of memory. The same inputs, values file
+A run takes about 5 minutes and uses about 3.5 GB of memory (measured on one Shi subject, 2 CPU
+threads). The same inputs, values file
 and `--seed` always give the same task and answers.
 
 By default, the simulation matches the source scan and the qsm-qc phantoms: 3 T, B0 along the
@@ -103,7 +104,8 @@ Set `action` (and `value`) to one of these:
 | `reference` | the region's mean becomes `reference_ppm` |
 
 `value` can be a number or a random draw from the run's seed: `{uniform: [lo, hi]}` or
-`{normal: [mean, sd]}`. With random values, each seed gives a different task, and the drawn values
+`{normal: [mean, sd]}`. Add `sign: random` to flip the drawn value's sign half the time. For
+example, `{uniform: [0.03, 0.08], sign: random}` is a change of 0.03-0.08 ppm, up or down. With random values, each seed gives a different task, and the drawn values
 are recorded in `answers/values_used.yaml`.
 
 Edits keep the region's own texture: `set` and `offset` shift every voxel by the same amount. The
@@ -117,7 +119,7 @@ A file can list only the regions it changes on top of the default file. For exam
 base: shi-default
 regions:
   GP_L:  {action: offset, value: 0.06}                      # left pallidum +0.06 ppm (right kept)
-  CN_R:  {action: offset, value: {uniform: [-0.04, 0.04]}}  # right caudate: random offset per seed
+  CN_R:  {action: offset, value: {uniform: [0.03, 0.06], sign: random}}  # right caudate: 0.03-0.06 ppm up or down
   RN_L:  {action: set, value: {uniform: [0.02, 0.14]}}      # left red nucleus: random mean per seed
 ```
 
@@ -155,8 +157,22 @@ qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv --tolerance 0.
 `--json` prints everything, including per-region errors. The true region means are the mean of the
 partial-volume truth over the region's voxels on the task grid.
 
-For robust results, make several tasks from different subjects and seeds, use random values for
-the edits (so no fixed pattern repeats), and include edits of either sign and on either side.
+For robust results:
+- make several tasks from different subjects and seeds;
+- use random values for the edits, so no fixed pattern repeats;
+- include edits of either sign and on either side;
+- keep every edit well above the tolerance (at least about 2x, e.g. 0.04 ppm or more with
+  `--tolerance 0.02`), so a solver that assumes left = right cannot pass by luck.
+
+Typical QSM pipelines underestimate contrast by 10-30 %, so a much tighter tolerance would also fail
+good reconstructions.
+
+**Example** (Shi subject 1, the asymmetry example file, seed 7):
+
+| Submission | Edited contrasts passed | All contrasts | Offset-free MAE | r |
+|---|---|---|---|---|
+| QSMxT defaults, BET mask (iLSQR), region means of its χ map | 3/3 | 15/15 | 0.012 ppm | 0.98 |
+| The default file's `reference_ppm` values (a literature-style guess) | 0/3 | 12/15 | | |
 
 ## What could still let a solver cheat
 
