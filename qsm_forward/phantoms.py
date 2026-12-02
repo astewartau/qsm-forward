@@ -1539,7 +1539,8 @@ def simulate_acquisition(phantom: Union[Phantom, str], bids_dir: str, TEs: Seque
                          TR: float = 0.035, flip_angle: float = 15.0, voxel_size=(1.0, 1.0, 1.0),
                          B0_dir=(0.0, 0.0, 1.0), noise_sigma: Optional[float] = None, seed: int = 0,
                          subject: str = "1", shim_order: Optional[int] = 2, phase_offset: bool = True,
-                         crop: bool = True, pad_mm: float = 60.0, workers: int = 2) -> dict:
+                         crop: bool = True, pad_mm: float = 60.0, workers: int = 2,
+                         extra_labels: Optional[dict] = None) -> dict:
     """Simulate a multi-echo GRE acquisition of a (fine-grid) phantom on a coarser acquisition grid.
 
     The signal is computed on the phantom's grid and reduced to the acquisition matrix by k-space
@@ -1564,6 +1565,9 @@ def simulate_acquisition(phantom: Union[Phantom, str], bids_dir: str, TEs: Seque
     and crops to the source field of view. χ on the acquisition grid is the mean over the brain part
     of each voxel inside the acquisition mask (partial volume >= 0.5); the true local field is that
     of χ inside the phantom's brain mask.
+
+    ``extra_labels`` (name -> integer map on the phantom's grid) are written like ``dseg``, as
+    ``*_desc-<name>_dseg`` (e.g. a region atlas for region means on the acquisition grid).
     """
     ph = Phantom.load(phantom) if isinstance(phantom, str) else phantom
     TEs = [float(t) for t in TEs]
@@ -1599,6 +1603,8 @@ def simulate_acquisition(phantom: Union[Phantom, str], bids_dir: str, TEs: Seque
     maps["dseg"] = ph.seg[ix].astype(np.int16)
     if ph.source_labels is not None:
         maps["desc-sources_dseg"] = ph.source_labels[ix].astype(np.int16)
+    for name, lab in (extra_labels or {}).items():
+        maps[f"desc-{name}_dseg"] = np.asarray(lab)[ix].astype(np.int16)
 
     aff = ph.affine.copy()
     aff[:3, :3] = ph.affine[:3, :3] * ratio[None, :]
