@@ -63,8 +63,8 @@ tasks/s1-seed7/
     generation.json                   every setting, the seed and file checksums
 ```
 
-A run takes about 5 minutes and uses about 3.5 GB of memory (measured on one Shi subject, 2 CPU
-threads). The same inputs, values file
+A run takes about 5 minutes and uses about 3.5 GB of memory (measured on one Shi subject with 2 CPU
+threads). Running the same command twice gives byte-identical task files and answers. The same inputs, values file
 and `--seed` always give the same task and answers.
 
 By default, the simulation matches the source scan and the qsm-qc phantoms: 3 T, B0 along the
@@ -170,7 +170,7 @@ For robust results:
 
 | Submission | Edited contrasts passed | All contrasts | Offset-free MAE | r |
 |---|---|---|---|---|
-| QSMxT defaults, BET mask (iLSQR), region means of its χ map | 3/3 | 15/15 | 0.012 ppm | 0.98 |
+| QSMxT defaults, BET mask (iLSQR), region means of its χ map | 3/3 | 14/15 (subthalamic nucleus, 118 voxels, off by 0.013 ppm) | 0.013 ppm | 0.98 |
 | The default file's `reference_ppm` values (a literature-style guess) | 0/3 | 12/15 | | |
 
 ## What could still let a solver cheat
