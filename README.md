@@ -360,6 +360,24 @@ phantoms.simulate_acquisition(fine, "bids", TEs, B0=3, TR=0.044, flip_angle=20,
 [`examples/invivo_phantoms.py`](qsm_forward/examples/invivo_phantoms.py) does both from the command
 line for a QSM-CI harmonization acquisition (`--seg`, `--upsample`, `--noise-sigma`).
 
+## QSM challenge datasets with edited regional susceptibility
+
+`qsm-forward-challenge` makes QSM tasks with known answers. Each task is a simulated multi-echo scan
+(magnitude and phase NIfTI with BIDS sidecars) of a real head, from the Shi et al. 2022 COSMOS data,
+with chosen regions changed (for example, left globus pallidus +0.06 ppm against the right, or a
+random value per seed). The answers go to a separate folder. Region values are set in a plain YAML
+file, and runs are reproducible from a seed.
+
+```bash
+qsm-forward-challenge values -o my-values.yaml          # edit: keep / set / offset / scale per region
+qsm-forward-challenge make --shi-raw subject1/1.mat --shi-processed Subject1 \
+    --values my-values.yaml --seed 7 --out tasks/s1-seed7  # -> task/ and answers/
+qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv
+```
+
+Guide (download, run, edit values, outputs, grading, what could still allow cheating):
+[docs/challenges.md](docs/challenges.md).
+
 ## Example simulating chi-separation (paramagnetic/diamagnetic) sources
 
 The optional chi-separation model splits total susceptibility into paramagnetic (χ⁺, e.g. iron) and diamagnetic (χ⁻, e.g. myelin/calcium) components and derives the associated relaxation maps. When you don't supply explicit χ⁺/χ⁻ maps, they are derived from the phantom's tissue segmentation using per-tissue reference values (see the attribution note above). Passing `chisep_signal=True` additionally switches the MEGRE magnitude to the chi-sep-aware signal model (R2 + Dr·|χ|) instead of R2*.

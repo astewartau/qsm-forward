@@ -1,0 +1,59 @@
+# Region values for qsm-forward-challenge (Shi et al. 2022 χ atlas regions).
+#
+# One line per region (left and right separately). Edit `action` (and `value`) to change a region:
+#   keep       the subject's own χ (default)
+#   set        region mean = value (ppm)
+#   offset     add value (ppm) to every voxel of the region
+#   scale      multiply the region's χ by value
+#   reference  region mean = reference_ppm
+# `value` is a number or a random draw from the run's --seed: {uniform: [lo, hi]} or {normal: [mean, sd]},
+# optionally with `sign: random` (e.g. {uniform: [0.03, 0.08], sign: random}: a change of 0.03-0.08 ppm either way).
+# Regions you leave out are kept. Changes keep the region's texture and blend into unlabelled
+# tissue within 1.5 mm (--halo-mm).
+#
+# Units and reference: ppm, with 0 = the median χ over the subject's brain mask (before edits).
+# Region means depend on the reference (CSF, white matter or whole brain), age and method, so
+# compare differences between regions when grading, not absolute values.
+#
+# reference_ppm: mean of the region over the 8 Shi et al. 2022 subjects' COSMOS maps (orientation-1
+# frame, cosmos1 minus its median over mask1), with the range over subjects in `range_ppm`.
+# Source: Shi Y, Feng R, Li Z, et al. Towards in vivo ground truth susceptibility for
+# single-orientation deep learning QSM: a multi-orientation gradient-echo MRI dataset. NeuroImage
+# 2022;261:119522. doi:10.1016/j.neuroimage.2022.119522. Data: OSF y6rc3 (raw) and yfms7 (processed).
+# Measured with qsm-forward (docs/challenges.md, "Reference values").
+# These are healthy-adult values at 3 T in line with the literature's ordering (globus pallidus and
+# substantia nigra highest, then red nucleus, dentate and putamen, caudate; thalamus near zero);
+# literature values vary with age (e.g. Li W, et al. Hum Brain Mapp 2014;35:2698-2713) and with the
+# reference region.
+
+regions:
+  PU_L:   {action: keep, reference_ppm: 0.0405, range_ppm: [0.0280, 0.0523]}  # putamen, left
+  PU_R:   {action: keep, reference_ppm: 0.0395, range_ppm: [0.0240, 0.0514]}  # putamen, right
+  CN_L:   {action: keep, reference_ppm: 0.0373, range_ppm: [0.0309, 0.0469]}  # caudate nucleus, left
+  CN_R:   {action: keep, reference_ppm: 0.0392, range_ppm: [0.0326, 0.0504]}  # caudate nucleus, right
+  NAC_L:  {action: keep, reference_ppm: -0.0044, range_ppm: [-0.0129, -0.0004]}  # nucleus accumbens, left
+  NAC_R:  {action: keep, reference_ppm: -0.0057, range_ppm: [-0.0163, 0.0025]}  # nucleus accumbens, right
+  VeP_L:  {action: keep, reference_ppm: 0.1146, range_ppm: [0.0910, 0.1289]}  # ventral pallidum, left
+  VeP_R:  {action: keep, reference_ppm: 0.0981, range_ppm: [0.0818, 0.1256]}  # ventral pallidum, right
+  GP_L:   {action: keep, reference_ppm: 0.1254, range_ppm: [0.1057, 0.1426]}  # globus pallidus, left
+  GP_R:   {action: keep, reference_ppm: 0.1270, range_ppm: [0.1084, 0.1485]}  # globus pallidus, right
+  SN_L:   {action: keep, reference_ppm: 0.1227, range_ppm: [0.1014, 0.1448]}  # substantia nigra, left
+  SN_R:   {action: keep, reference_ppm: 0.1202, range_ppm: [0.0960, 0.1375]}  # substantia nigra, right
+  RN_L:   {action: keep, reference_ppm: 0.0683, range_ppm: [0.0430, 0.0844]}  # red nucleus, left
+  RN_R:   {action: keep, reference_ppm: 0.0676, range_ppm: [0.0445, 0.0817]}  # red nucleus, right
+  STN_L:  {action: keep, reference_ppm: 0.0910, range_ppm: [0.0756, 0.0997]}  # subthalamic nucleus, left
+  STN_R:  {action: keep, reference_ppm: 0.0887, range_ppm: [0.0729, 0.1032]}  # subthalamic nucleus, right
+  HN_L:   {action: keep, reference_ppm: -0.0006, range_ppm: [-0.0111, 0.0128]}  # habenular nuclei, left
+  HN_R:   {action: keep, reference_ppm: -0.0015, range_ppm: [-0.0072, 0.0026]}  # habenular nuclei, right
+  AN_L:   {action: keep, reference_ppm: -0.0084, range_ppm: [-0.0193, 0.0104]}  # thalamus, AN (atlas abbreviation), left
+  AN_R:   {action: keep, reference_ppm: -0.0111, range_ppm: [-0.0299, 0.0056]}  # thalamus, AN (atlas abbreviation), right
+  MN_L:   {action: keep, reference_ppm: 0.0027, range_ppm: [-0.0024, 0.0122]}  # thalamus, MN (atlas abbreviation), left
+  MN_R:   {action: keep, reference_ppm: 0.0019, range_ppm: [-0.0004, 0.0054]}  # thalamus, MN (atlas abbreviation), right
+  IML_L:  {action: keep, reference_ppm: -0.0044, range_ppm: [-0.0076, -0.0008]}  # thalamus, IML (atlas abbreviation), left
+  IML_R:  {action: keep, reference_ppm: -0.0042, range_ppm: [-0.0071, 0.0015]}  # thalamus, IML (atlas abbreviation), right
+  LN_L:   {action: keep, reference_ppm: -0.0040, range_ppm: [-0.0074, -0.0010]}  # thalamus, LN (atlas abbreviation), left
+  LN_R:   {action: keep, reference_ppm: -0.0048, range_ppm: [-0.0083, -0.0007]}  # thalamus, LN (atlas abbreviation), right
+  Pul_L:  {action: keep, reference_ppm: 0.0282, range_ppm: [-0.0009, 0.0390]}  # pulvinar, left
+  Pul_R:  {action: keep, reference_ppm: 0.0290, range_ppm: [0.0087, 0.0378]}  # pulvinar, right
+  DN_L:   {action: keep, reference_ppm: 0.0714, range_ppm: [0.0420, 0.0942]}  # dentate nucleus, left
+  DN_R:   {action: keep, reference_ppm: 0.0720, range_ppm: [0.0428, 0.1015]}  # dentate nucleus, right

@@ -1,3 +1,4 @@
 include qsm_forward/label.json
 include NOTICE
 include LICENSE
+include qsm_forward/challenge_values/*.yaml

@@ -40,3 +40,4 @@ __all__ = [
 
 from . import chisep  # noqa: E402  (named chi-separation phantoms; imports the names above)
 from . import phantoms  # noqa: E402  (in vivo-derived head phantoms, strong sources and pathology)
+from . import challenge  # noqa: E402  (challenge datasets with edited regional susceptibility)

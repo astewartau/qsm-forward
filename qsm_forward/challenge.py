@@ -1,0 +1,738 @@
+"""QSM challenge datasets with known, edited regional susceptibility.
+
+A challenge is a simulated multi-echo GRE scan (magnitude + phase NIfTI with BIDS sidecars, like a
+real acquisition) whose χ truth is an in vivo map with some regions deliberately changed: a region's
+mean set to a chosen value, offset, or scaled, so the left and right side of a structure can differ
+by a chosen amount. Recovering those values from the data needs a real QSM reconstruction; reading
+values from the literature does not give them. Answers (the true region means on the task grid,
+the truth χ, mask and labels) go to a separate folder, so the task folder can be handed out alone.
+
+Pipeline (:func:`make_challenge`):
+
+1. inputs: an in vivo χ map (COSMOS preferred), its multi-echo magnitude, a brain mask and a region
+   label map with names; :func:`load_shi_subject` reads them from the Shi et al. 2022 data as
+   downloaded from OSF (raw orientation 1 + processed COSMOS, mask and χ atlas);
+2. phantom: :func:`qsm_forward.phantoms.build_invivo_phantom` (cleaned χ truth, head model, M0,
+   R2*), as the COSMOS-derived phantoms of qsm-qc were built;
+3. region edits (:func:`edit_regions`) from a values file (:func:`load_values`), on the truth's grid
+   before upsampling: inside a region the change is uniform (``set``, ``offset``) or proportional
+   (``scale``), so the region's own texture is kept; unlabelled brain voxels within ``halo_mm`` of
+   an edited region get the change with a Gaussian fall-off, so the boundary is a blend rather than
+   a step. Values can be fixed or drawn from a seeded distribution;
+4. simulation: :func:`qsm_forward.phantoms.upsample_phantom` (1.5x finer grid) and
+   :func:`qsm_forward.phantoms.simulate_acquisition` (k-space crop to the acquisition voxel size,
+   complex noise with σ calibrated on the source data);
+5. outputs: the task folder (BIDS echoes with plain sidecars, optionally the region labels) and the
+   answer folder (region means of the partial-volume truth on the task grid, L - R differences,
+   χ, mask, labels, local field, the values used and every setting).
+
+Everything random (value draws, noise) comes from ``seed``, so a challenge is reproducible from its
+inputs, values file and seed. :func:`grade` scores a submission (region means) against the answers.
+
+Command line: ``qsm-forward-challenge make | values | grade`` (see ``docs/challenges.md``).
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from typing import Optional, Sequence
+
+import nibabel as nib
+import numpy as np
+from scipy import ndimage as ndi
+
+from . import phantoms
+
+# ---------------------------------------------------------------------------------------------
+# Shi et al. 2022 χ atlas (atlas_modified_N.nii.gz; ids and abbreviations from the dataset's
+# atlas_label_modified.txt)
+
+SHI_ATLAS = {
+    1: ("PU_L", "putamen, left"), 2: ("PU_R", "putamen, right"),
+    3: ("CN_L", "caudate nucleus, left"), 4: ("CN_R", "caudate nucleus, right"),
+    5: ("NAC_L", "nucleus accumbens, left"), 6: ("NAC_R", "nucleus accumbens, right"),
+    7: ("VeP_L", "ventral pallidum, left"), 8: ("VeP_R", "ventral pallidum, right"),
+    9: ("GP_L", "globus pallidus, left"), 10: ("GP_R", "globus pallidus, right"),
+    13: ("SN_L", "substantia nigra, left"), 14: ("SN_R", "substantia nigra, right"),
+    17: ("RN_L", "red nucleus, left"), 18: ("RN_R", "red nucleus, right"),
+    19: ("STN_L", "subthalamic nucleus, left"), 20: ("STN_R", "subthalamic nucleus, right"),
+    21: ("HN_L", "habenular nuclei, left"), 22: ("HN_R", "habenular nuclei, right"),
+    23: ("AN_L", "thalamus, AN (atlas abbreviation), left"), 24: ("AN_R", "thalamus, AN (atlas abbreviation), right"),
+    25: ("MN_L", "thalamus, MN (atlas abbreviation), left"), 26: ("MN_R", "thalamus, MN (atlas abbreviation), right"),
+    27: ("IML_L", "thalamus, IML (atlas abbreviation), left"), 28: ("IML_R", "thalamus, IML (atlas abbreviation), right"),
+    29: ("LN_L", "thalamus, LN (atlas abbreviation), left"), 30: ("LN_R", "thalamus, LN (atlas abbreviation), right"),
+    31: ("Pul_L", "pulvinar, left"), 32: ("Pul_R", "pulvinar, right"),
+    33: ("DN_L", "dentate nucleus, left"), 34: ("DN_R", "dentate nucleus, right"),
+}
+# Shi atlas id -> the head phantom's tissue label (caudate 1, globus pallidus 2, putamen 3, red
+# nucleus 4, dentate 5, substantia nigra 6), for per-tissue R1, as the qsm-qc phantoms were built
+SHI_ATLAS_TO_PHANTOM = {1: 3, 2: 3, 3: 1, 4: 1, 9: 2, 10: 2, 17: 4, 18: 4, 33: 5, 34: 5, 13: 6, 14: 6}
+# Shi raw files do not record these; values from a later description of the protocol (unverified).
+# They cancel when the challenge is simulated with the source protocol (the default).
+SHI_TR_S = 0.044
+SHI_FLIP_DEG = 20.0
+
+ACTIONS = ("keep", "set", "offset", "scale", "reference")
+TASK_SUBJECT = "01"
+
+
+# ---------------------------------------------------------------------------------------------
+# inputs
+
+
+def estimate_noise_sigma(magnitude: np.ndarray, TEs: Sequence[float], mask: np.ndarray) -> float:
+    """Complex noise σ (signal units) from multi-echo magnitude: the median over ``mask`` of the RMS
+    residual of a signal-weighted log-linear mono-exponential fit, divided by 0.918 (the median of
+    that residual for pure Gaussian noise with 6 echoes, n - 2 degrees of freedom). Real data add
+    model error, so this is an upper bound; it is how the qsm-qc phantoms were calibrated."""
+    te = np.asarray(TEs, float)
+    X = np.asarray(magnitude, np.float64)[np.asarray(mask, bool)]
+    Y = np.log(np.maximum(X, 1e-6))
+    W = X ** 2
+    sw, st, stt = W.sum(1), (W * te).sum(1), (W * te ** 2).sum(1)
+    sy, sty = (W * Y).sum(1), (W * te * Y).sum(1)
+    det = sw * stt - st ** 2
+    b = (sw * sty - st * sy) / det
+    a = (sy - b * st) / sw
+    r = X - np.exp(a[:, None] + b[:, None] * te)
+    s = np.sqrt((r ** 2).sum(1) / max(len(te) - 2, 1))
+    return float(np.median(s) / 0.918)
+
+
+def _shi_affine(shape, atlas):
+    """1 mm, centred; axis 1 posterior -> anterior, axis 2 inferior -> superior (B0 along it). The
+    sign of axis 0 is set so that the atlas's left structures are on the left (RAS world)."""
+    a = np.eye(4)
+    left = np.isin(atlas, [k for k, (n, _) in SHI_ATLAS.items() if n.endswith("_L")])
+    right = np.isin(atlas, [k for k, (n, _) in SHI_ATLAS.items() if n.endswith("_R")])
+    if left.any() and right.any():
+        xl = np.nonzero(left)[0].mean()
+        xr = np.nonzero(right)[0].mean()
+        if xl > xr:                      # left at higher index: world x must decrease along axis 0
+            a[0, 0] = -1.0
+    c = (np.array(shape) - 1) / 2.0
+    a[:3, 3] = -a[:3, :3] @ c
+    return a
+
+
+def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> dict:
+    """Read one Shi et al. 2022 subject as downloaded from OSF.
+
+    ``raw_mat``: the raw file of head orientation 1 (OSF y6rc3, ``subjectN/1.mat``, MATLAB v7.3:
+    ``data`` echoes x 160 x 224 x 210 complex, coil-combined; ``TE``, ``B0``). ``processed_dir``:
+    the subject's folder of the processed set (OSF yfms7, ``train_data/SubjectN`` or
+    ``test_data/SubjectN``: ``cosmos1``, ``mask1``, ``atlas_modified_1``).
+
+    The processed maps are on orientation 1's grid; the raw orientation-1 data are the same grid
+    after transposing to (210, 224, 160) and flipping axis 1, with the opposite phase sign (checked
+    on all 8 subjects). Only orientation 1 pairs with COSMOS without registration.
+    """
+    try:
+        import h5py
+    except ImportError as e:  # pragma: no cover
+        raise ImportError("reading the Shi raw .mat files needs h5py (pip install h5py)") from e
+    if orientation != 1:
+        raise ValueError("only orientation 1 is on the COSMOS grid")
+    cos_img = nib.load(os.path.join(processed_dir, "cosmos1.nii.gz"))
+    chi = cos_img.get_fdata(dtype=np.float32)
+    mask = np.asarray(nib.load(os.path.join(processed_dir, "mask1.nii.gz")).dataobj) > 0
+    atlas = np.asarray(nib.load(os.path.join(processed_dir, "atlas_modified_1.nii.gz")).dataobj).astype(np.int32)
+    with h5py.File(raw_mat, "r") as f:
+        TEs = np.array(f["TE"]).ravel().astype(float)
+        B0 = float(np.array(f["B0"]).ravel()[0])
+        d = f["data"]
+        mags = []
+        for i in range(d.shape[0]):
+            e = d[i]
+            z = np.flip(np.transpose(e["real"] + 1j * e["imag"], (2, 1, 0)), 1)
+            mags.append(np.abs(z).astype(np.float32))
+    mag = np.stack(mags, -1)
+    if mag.shape[:3] != chi.shape:
+        raise ValueError(f"raw data {mag.shape[:3]} and COSMOS {chi.shape} grids differ: wrong subject or orientation?")
+    regions = np.where(mask, atlas, 0).astype(np.int32)
+    regions[~np.isin(regions, list(SHI_ATLAS))] = 0
+    sigma = estimate_noise_sigma(mag, TEs, ndi.binary_erosion(mask, iterations=3))
+    tissue = np.zeros(chi.shape, np.int16)
+    for k, lab in SHI_ATLAS_TO_PHANTOM.items():
+        tissue[regions == k] = lab
+    return {"chi": chi, "magnitude": mag, "mask": mask, "regions": regions,
+            "region_names": {k: v for k, v in SHI_ATLAS.items()}, "TEs": TEs.tolist(), "B0": B0,
+            "B0_dir": [0.0, 0.0, 1.0], "TR": SHI_TR_S, "flip_angle": SHI_FLIP_DEG,
+            "voxel_size": [float(v) for v in cos_img.header.get_zooms()[:3]],
+            "affine": _shi_affine(chi.shape, regions), "noise_sigma": sigma, "tissue_labels": tissue,
+            "source": {"dataset": "Shi et al. 2022, NeuroImage 261:119522 (doi:10.1016/j.neuroimage.2022.119522)",
+                       "raw": os.path.abspath(raw_mat), "processed": os.path.abspath(processed_dir),
+                       "chi": "cosmos1 (COSMOS, orientation-1 frame)", "magnitude": "raw orientation 1",
+                       "regions": "atlas_modified_1 (Shi χ atlas)"}}
+
+
+def read_region_names(path: str) -> dict:
+    """Region names from a TSV/CSV with columns ``index``, ``name`` and optionally ``description``."""
+    with open(path, newline="") as fh:
+        dialect = csv.Sniffer().sniff(fh.read(4096), delimiters="\t,")
+        fh.seek(0)
+        rows = list(csv.DictReader(fh, dialect=dialect))
+    return {int(r["index"]): (r["name"], r.get("description") or r["name"]) for r in rows}
+
+
+# ---------------------------------------------------------------------------------------------
+# values file
+
+
+def default_values_path(name: str = "shi-default") -> str:
+    """Path of a values file shipped with the package (``shi-default``, ``shi-example-asymmetry``)."""
+    return os.path.join(os.path.dirname(__file__), "challenge_values", f"regions-{name}.yaml")
+
+
+def load_values(path: str) -> dict:
+    """Read a values file (YAML): ``regions: {NAME: {action, value, reference_ppm, ...}}``.
+
+    ``action`` is one of ``keep`` (the subject's own values), ``set`` (region mean = value, ppm),
+    ``offset`` (add value, ppm), ``scale`` (multiply by value), ``reference`` (region mean =
+    ``reference_ppm``). ``value`` is a number or a seeded draw: ``{uniform: [lo, hi]}`` or
+    ``{normal: [mean, sd]}``, optionally with ``sign: random`` (the drawn value's sign flipped with
+    probability 1/2). Regions not listed are kept. A file may name another with
+    ``base: <file>`` (relative to itself, or ``shi-default``); its regions are read first and the
+    file's own entries update them."""
+    import yaml
+
+    with open(path) as fh:
+        spec = yaml.safe_load(fh) or {}
+    regions = {}
+    base = spec.get("base")
+    if base:
+        bp = default_values_path(base) if not os.path.splitext(base)[1] else os.path.join(os.path.dirname(os.path.abspath(path)), base)
+        regions.update(load_values(bp)["regions"])
+    for name, entry in (spec.get("regions") or {}).items():
+        entry = dict(entry or {})
+        merged = dict(regions.get(name, {}))
+        merged.update(entry)
+        action = merged.get("action", "keep")
+        if action not in ACTIONS:
+            raise ValueError(f"{path}: region {name}: action {action!r} is not one of {ACTIONS}")
+        if action in ("set", "offset", "scale") and "value" not in merged:
+            raise ValueError(f"{path}: region {name}: action {action!r} needs a value")
+        if action == "reference" and "reference_ppm" not in merged:
+            raise ValueError(f"{path}: region {name}: action 'reference' needs reference_ppm")
+        regions[name] = merged
+    return {"regions": regions, "path": os.path.abspath(path)}
+
+
+def _draw(v, rng):
+    if isinstance(v, dict):
+        if "uniform" in v:
+            lo, hi = v["uniform"]
+            x = float(rng.uniform(lo, hi))
+        elif "normal" in v:
+            mu, sd = v["normal"]
+            x = float(rng.normal(mu, sd))
+        else:
+            raise ValueError(f"unknown distribution {v}")
+        if v.get("sign") == "random":       # e.g. a size of 0.03-0.08 ppm, either direction
+            x = x if rng.random() < 0.5 else -x
+        return x
+    return float(v)
+
+
+def resolve_values(values: dict, region_names: dict, rng) -> dict:
+    """{label: {name, action, value}} for the edited regions, with random values drawn in region
+    order (so the draws depend only on the values file and the seed)."""
+    by_name = {n: k for k, (n, _) in region_names.items()}
+    unknown = sorted(set(values["regions"]) - set(by_name))
+    if unknown:
+        raise ValueError(f"values file names regions not in the label map: {unknown}; known: {sorted(by_name)}")
+    out = {}
+    for name in sorted(values["regions"], key=lambda n: by_name[n]):
+        e = values["regions"][name]
+        action = e.get("action", "keep")
+        if action == "keep":
+            continue
+        if action == "reference":
+            out[by_name[name]] = {"name": name, "action": "set", "value": float(e["reference_ppm"]),
+                                  "requested": "reference"}
+        else:
+            out[by_name[name]] = {"name": name, "action": action, "value": _draw(e["value"], rng),
+                                  "requested": e["value"]}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# region edits
+
+
+def edit_regions(chi: np.ndarray, mask: np.ndarray, regions: np.ndarray, resolved: dict, voxel_size,
+                 halo_mm: float = 1.5, halo_sigma_mm: float = 0.75) -> tuple:
+    """Apply the resolved edits to ``chi`` (ppm) inside ``mask``.
+
+    Inside region r: ``set`` adds (value - mean_r), ``offset`` adds value, ``scale`` multiplies by
+    value, so the region's own texture is kept and its mean becomes exactly what was asked.
+    Unlabelled brain voxels (label 0) within ``halo_mm`` of an edited region get its additive change
+    (for ``scale``: (value - 1) mean_r) times exp(-d^2 / 2 halo_sigma_mm^2), d the distance to the
+    region, so the boundary blends; voxels of other regions are not changed. Returns
+    (edited chi, {label: {mean_before, mean_after, delta, n_voxels}})."""
+    chi = np.asarray(chi, np.float32)
+    mask = np.asarray(mask, bool)
+    regions = np.asarray(regions)
+    out = chi.copy()
+    info = {}
+    add = np.zeros(chi.shape, np.float32)          # additive change per edited region, for the halo
+    for lab, e in resolved.items():
+        r = (regions == lab) & mask
+        n = int(r.sum())
+        if n == 0:
+            info[lab] = {"n_voxels": 0, "mean_before": None, "mean_after": None, "delta": None}
+            continue
+        m = float(chi[r].mean())
+        if e["action"] == "set":
+            d = e["value"] - m
+            out[r] = chi[r] + d
+        elif e["action"] == "offset":
+            d = e["value"]
+            out[r] = chi[r] + d
+        elif e["action"] == "scale":
+            d = (e["value"] - 1.0) * m
+            out[r] = chi[r] * e["value"]
+        else:
+            raise ValueError(e["action"])
+        add[r] = d
+        info[lab] = {"n_voxels": n, "mean_before": m, "mean_after": float(out[r].mean()), "delta": float(d)}
+    edited = np.isin(regions, [k for k, v in info.items() if v["n_voxels"]]) & mask
+    if halo_mm > 0 and edited.any():
+        vox = np.asarray(voxel_size, float)[:3]
+        dist, idx = ndi.distance_transform_edt(~edited, sampling=vox, return_indices=True)
+        halo = mask & (regions == 0) & (dist > 0) & (dist <= halo_mm)
+        near = tuple(i[halo] for i in idx)
+        w = np.exp(-dist[halo] ** 2 / (2.0 * halo_sigma_mm ** 2)).astype(np.float32)
+        out[halo] = chi[halo] + w * add[near]
+    return out, info
+
+
+# ---------------------------------------------------------------------------------------------
+# challenge
+
+
+def _md5(path, chunk=1 << 20):
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(chunk), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _save_gz(src_nii: str, dst: str, dtype=None):
+    img = nib.load(src_nii)
+    data = np.asanyarray(img.dataobj)
+    if dtype is not None:
+        data = data.astype(dtype)
+    out = nib.Nifti1Image(data, img.affine)
+    out.header.set_zooms(img.header.get_zooms()[:3])
+    out.header.set_xyzt_units("mm")
+    out.set_qform(img.affine, code=1)
+    out.set_sform(img.affine, code=1)
+    nib.save(out, dst)
+
+
+def _write_tsv(path, header, rows):
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def _pairs(region_names: dict) -> list:
+    """(left label, right label, base name) for names ending in _L / _R."""
+    by_name = {n: k for k, (n, _) in region_names.items()}
+    out = []
+    for n, k in sorted(by_name.items(), key=lambda t: t[1]):
+        if n.endswith("_L") and n[:-2] + "_R" in by_name:
+            out.append((k, by_name[n[:-2] + "_R"], n[:-2]))
+    return out
+
+
+def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, regions: np.ndarray,
+                   region_names: dict, TEs: Sequence[float], voxel_size, task_dir: str, answer_dir: str,
+                   values: Optional[dict] = None, seed: int = 0, B0: float = 3.0, B0_dir=(0.0, 0.0, 1.0),
+                   TR: float = 0.035, flip_angle: float = 15.0, affine: Optional[np.ndarray] = None,
+                   noise_sigma: Optional[float] = None, acq_voxel_size=None, acq_TEs: Optional[Sequence[float]] = None,
+                   acq_B0: Optional[float] = None, upsample: float = 1.5, tissue_labels: Optional[np.ndarray] = None,
+                   give_labels: bool = True, halo_mm: float = 1.5, work_dir: Optional[str] = None,
+                   keep_work: bool = False, source: Optional[dict] = None, clean: Optional[dict] = None,
+                   workers: int = 2, log=print) -> dict:
+    """Build one challenge: task folder (handed to the solver) and answer folder (kept back).
+
+    ``chi``, ``magnitude`` (echoes last), ``mask``, ``regions`` are on one grid of ``voxel_size``
+    mm with ``affine``; ``region_names`` maps label -> (name, description); ``TEs`` (s), ``B0``
+    (T), ``TR`` (s), ``flip_angle`` (degrees) describe the source acquisition. ``acq_*`` override
+    the simulated protocol (default: the source's). ``noise_sigma`` is the complex noise σ in the
+    magnitude's units (None: estimated from the magnitude, :func:`estimate_noise_sigma`; 0: no
+    noise). ``values`` from :func:`load_values` (None: no edits). ``tissue_labels``: head phantom
+    tissue labels inside the brain (for per-tissue R1; matter only if TR or flip angle change).
+    """
+    t_start = _now()
+    vox = np.asarray(voxel_size, float)[:3]
+    affine = np.diag(list(vox) + [1.0]) if affine is None else np.asarray(affine, float)
+    mag = np.asarray(magnitude, np.float32)
+    if mag.ndim == 3:
+        mag = mag[..., None]
+    mask = np.asarray(mask, bool)
+    regions = np.where(mask, np.asarray(regions), 0).astype(np.int32)
+    ss = np.random.SeedSequence(int(seed))
+    rng_values, rng_noise = [np.random.default_rng(s) for s in ss.spawn(2)]
+    noise_seed = int(rng_noise.integers(2 ** 31 - 1))
+    if noise_sigma is None:
+        noise_sigma = estimate_noise_sigma(mag, TEs, ndi.binary_erosion(mask, iterations=3))
+    resolved = resolve_values(values, region_names, rng_values) if values else {}
+
+    # 1. phantom on the source grid (cleaned truth, head model), as the qsm-qc phantoms
+    log(f"building phantom ({chi.shape}, {vox.tolist()} mm)")
+    ph = phantoms.build_invivo_phantom(
+        chi, mag, TEs, vox, mask, affine=affine, chi_support=mask, TR=TR, flip_angle=flip_angle,
+        B0_dir=B0_dir, seg=tissue_labels, clean=clean, neck_mm=40.0, cut_extend_mm=20.0, name="challenge")
+    del mag
+    box = tuple(slice(lo, hi) for lo, hi in ph.fov)
+    reg_ext = np.zeros(ph.chi.shape, np.int32)
+    reg_ext[box] = regions
+
+    # 2. region edits on the cleaned truth, inside the brain
+    chi_before = ph.chi.copy()
+    edited, edit_info = edit_regions(ph.chi, ph.mask, reg_ext, resolved, vox, halo_mm=halo_mm)
+    ph.chi = np.where(ph.mask, edited, ph.chi).astype(np.float32)
+    for lab, e in resolved.items():
+        if edit_info[lab]["n_voxels"] == 0:
+            log(f"  {e['name']}: not in this subject's label map, skipped")
+            continue
+        log(f"  {e['name']}: {e['action']} {e['value']:+.4f} -> mean {edit_info[lab]['mean_before']:.4f} -> "
+            f"{edit_info[lab]['mean_after']:.4f} ppm")
+
+    # 3. finer grid, simulation
+    f = float(upsample)
+    pad = []
+    for n in ph.chi.shape:                         # pad so factor x shape is whole (1.5: even sizes)
+        k = 0
+        while abs((n + k) * f - round((n + k) * f)) > 1e-6:
+            k += 1
+        pad.append(k)
+    if any(pad):
+        ph, reg_ext = _pad_phantom(ph, reg_ext, pad)
+    log(f"upsampling x{f}")
+    fine = phantoms.upsample_phantom(ph, f) if f != 1.0 else ph
+    if f != 1.0:
+        reg_fine = phantoms._affine_zoom(reg_ext.astype(np.float32), f, fine.chi.shape, 0).astype(np.int32)
+        reg_fine[~fine.mask] = 0
+    else:
+        reg_fine = reg_ext
+    del ph, chi_before
+    parent = os.path.dirname(os.path.abspath(task_dir))
+    os.makedirs(parent, exist_ok=True)
+    work = work_dir or tempfile.mkdtemp(prefix=".challenge-work-", dir=parent)
+    bids = os.path.join(work, "bids")
+    log(f"simulating ({fine.chi.shape} at {fine.voxel_size.round(3).tolist()} mm)")
+    sim = phantoms.simulate_acquisition(
+        fine, bids, acq_TEs or TEs, B0=acq_B0 or B0, TR=TR, flip_angle=flip_angle,
+        voxel_size=acq_voxel_size if acq_voxel_size is not None else vox, B0_dir=B0_dir,
+        noise_sigma=noise_sigma or None, seed=noise_seed, subject="1", workers=workers,
+        extra_labels={"regions": reg_fine})
+    del fine, reg_fine
+
+    # 4. answers: truth region means on the task grid
+    der = sim["derivatives"]
+    truth = np.asarray(nib.load(sim["chi"]).dataobj, np.float32)
+    tmask = np.asarray(nib.load(sim["mask"]).dataobj) > 0
+    treg = np.asarray(nib.load(os.path.join(der, "sub-1_desc-regions_dseg.nii")).dataobj).astype(np.int32)
+    treg[~tmask] = 0
+    os.makedirs(answer_dir, exist_ok=True)
+    os.makedirs(task_dir, exist_ok=True)
+    rows = []
+    means = {}
+    for lab in sorted(region_names):
+        name, desc = region_names[lab]
+        r = treg == lab
+        n = int(r.sum())
+        mean = float(truth[r].mean()) if n else None
+        means[lab] = mean
+        e = resolved.get(lab)
+        rows.append({"region": name, "label": int(lab), "description": desc, "n_voxels": n,
+                     "true_mean_ppm": None if mean is None else round(mean, 5),
+                     "action": e["action"] if e else "keep",
+                     "value": None if not e else round(e["value"], 5),
+                     "mean_before_edit_ppm": None if not e or edit_info[lab]["mean_before"] is None
+                     else round(edit_info[lab]["mean_before"], 5)})
+    contrasts = []
+    for l, r_, base in _pairs(region_names):
+        if means[l] is not None and means[r_] is not None:
+            contrasts.append({"contrast": f"{base}_L-{base}_R", "true_ppm": round(means[l] - means[r_], 5),
+                              "edited": bool(l in resolved or r_ in resolved)})
+    with open(os.path.join(answer_dir, "answer_key.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]), lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    key = {"units": "ppm", "chi_reference": "the truth's zero is the median χ over the source brain mask "
+           "before editing; compare differences between regions (reference-free), not absolute values",
+           "region_mean": "mean of the partial-volume truth χ over the region's voxels on the task grid, "
+           "inside the truth mask", "regions": rows, "contrasts_left_minus_right": contrasts}
+    with open(os.path.join(answer_dir, "answer_key.json"), "w") as fh:
+        json.dump(key, fh, indent=1)
+    for name, dst, dt in (("Chimap", "chi.nii.gz", np.float32), ("mask", "mask.nii.gz", np.uint8),
+                          ("desc-regions_dseg", "regions.nii.gz", np.int16),
+                          ("fieldmap-local", "local_field.nii.gz", np.float32)):
+        _save_gz(os.path.join(der, f"sub-1_{name}.nii"), os.path.join(answer_dir, dst), dt)
+    _write_tsv(os.path.join(answer_dir, "regions.tsv"), ["index", "name", "description"],
+               [(k, *region_names[k]) for k in sorted(region_names)])
+    import yaml
+    with open(os.path.join(answer_dir, "values_used.yaml"), "w") as fh:
+        yaml.safe_dump({"seed": int(seed), "regions": {e["name"]: {"action": e["action"], "value": round(e["value"], 6)}
+                                                       for e in resolved.values()}}, fh, sort_keys=False)
+
+    # 5. task folder: echoes with plain sidecars, nothing about the truth or the edits
+    anat_src = sim["anat"]
+    anat = os.path.join(task_dir, f"sub-{TASK_SUBJECT}", "anat")
+    os.makedirs(anat, exist_ok=True)
+    keep_keys = ("EchoTime", "MagneticFieldStrength", "EchoNumber", "RepetitionTime", "FlipAngle", "ImageType")
+    TEs_out = [float(t) for t in (acq_TEs or TEs)]
+    for i in range(1, len(TEs_out) + 1):
+        for part in ("mag", "phase"):
+            stem = f"_echo-{i}_part-{part}_MEGRE"
+            _save_gz(os.path.join(anat_src, f"sub-1{stem}.nii"), os.path.join(anat, f"sub-{TASK_SUBJECT}{stem}.nii.gz"))
+            side = json.load(open(os.path.join(anat_src, f"sub-1{stem}.json")))
+            side = {k: side[k] for k in keep_keys if k in side}
+            if list(np.round(np.asarray(B0_dir, float) / np.linalg.norm(B0_dir), 6)) != [0.0, 0.0, 1.0]:
+                side["B0_dir"] = [float(v) for v in B0_dir]
+            with open(os.path.join(anat, f"sub-{TASK_SUBJECT}{stem}.json"), "w") as fh:
+                json.dump(side, fh, indent=1)
+    with open(os.path.join(task_dir, "dataset_description.json"), "w") as fh:
+        json.dump({"Name": "QSM task", "BIDSVersion": "1.9.0", "DatasetType": "raw"}, fh, indent=1)
+    if give_labels:
+        lab_dir = os.path.join(task_dir, "derivatives", "regions", f"sub-{TASK_SUBJECT}", "anat")
+        os.makedirs(lab_dir, exist_ok=True)
+        _save_gz(os.path.join(der, "sub-1_desc-regions_dseg.nii"),
+                 os.path.join(lab_dir, f"sub-{TASK_SUBJECT}_desc-regions_dseg.nii.gz"), np.int16)
+        _write_tsv(os.path.join(lab_dir, f"sub-{TASK_SUBJECT}_desc-regions_dseg.tsv"), ["index", "name", "description"],
+                   [(k, *region_names[k]) for k in sorted(region_names)])
+
+    gen = {"qsm_forward_version": _version(), "seed": int(seed), "noise_seed": noise_seed,
+           "values_file": (values or {}).get("path"), "noise_sigma": float(noise_sigma or 0.0),
+           "upsample": f, "halo_mm": halo_mm, "give_labels": bool(give_labels),
+           "source": source or {}, "source_protocol": {"TEs": [float(t) for t in TEs], "B0": B0, "TR": TR,
+                                                      "flip_angle": flip_angle, "voxel_size": vox.tolist()},
+           "simulation": sim["simulation"], "edits": {e["name"]: {**{k: v for k, v in e.items() if k != "name"},
+                                                               **edit_info[lab]} for lab, e in resolved.items()},
+           "task_files_md5": {os.path.relpath(p, task_dir): _md5(p) for p in _files(task_dir)},
+           "runtime_s": round(_now() - t_start, 1)}
+    with open(os.path.join(answer_dir, "generation.json"), "w") as fh:
+        json.dump(gen, fh, indent=1, default=phantoms._json_default)
+    if not keep_work and work_dir is None:
+        shutil.rmtree(work, ignore_errors=True)
+    log(f"done in {gen['runtime_s']} s: task {task_dir}, answers {answer_dir}")
+    return {"task_dir": task_dir, "answer_dir": answer_dir, "answer_key": key, "generation": gen}
+
+
+def _pad_phantom(ph, reg, pad):
+    """Pad every array of the phantom (and the region map) at the far end of each axis by ``pad``
+    slices, replicating the edge (air stays air); the field of view is unchanged."""
+    widths = [(0, int(k)) for k in pad]
+    for key in ("chi", "M0", "R1", "R2star", "mask", "seg", "filled", "source_labels"):
+        a = getattr(ph, key)
+        if a is not None:
+            setattr(ph, key, np.pad(a, widths, mode="edge"))
+    return ph, np.pad(reg, widths, mode="constant")
+
+
+def _files(d):
+    for root, _, files in os.walk(d):
+        for fn in sorted(files):
+            yield os.path.join(root, fn)
+
+
+def _now():
+    import time
+    return time.time()
+
+
+def _version():
+    try:
+        from .qsm_forward import get_version
+        return get_version()
+    except Exception:  # pragma: no cover
+        return "unknown"
+
+
+# ---------------------------------------------------------------------------------------------
+# grading
+
+
+def read_submission(path: str) -> dict:
+    """Region means from a CSV/TSV with columns ``region`` and ``chi_ppm`` (or ``mean_ppm``)."""
+    with open(path, newline="") as fh:
+        dialect = csv.Sniffer().sniff(fh.read(4096), delimiters="\t,")
+        fh.seek(0)
+        rows = list(csv.DictReader(fh, dialect=dialect))
+    col = "chi_ppm" if rows and "chi_ppm" in rows[0] else "mean_ppm"
+    out = {}
+    for r in rows:
+        v = (r.get(col) or "").strip()
+        if v and v.lower() not in ("nan", "na"):
+            out[r["region"].strip()] = float(v)
+    return out
+
+
+def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.01, relative_tolerance: float = 0.35) -> dict:
+    """Score region means against the answer key, without depending on the χ reference.
+
+    - ``contrasts``: each left - right difference (bilateral regions present in both); a contrast
+      passes if |error| <= ``tolerance_ppm`` + ``relative_tolerance`` x |true difference| (QSM
+      reconstructions typically underestimate contrast by 10-35 %). Edited contrasts are the ones
+      that cannot be guessed from left-right symmetry or literature values.
+    - ``regions``: errors after removing the mean over the graded regions from both sides (so any
+      constant reference offset cancels): MAE, RMSE and Pearson r.
+    """
+    key = json.load(open(os.path.join(answer_dir, "answer_key.json")))
+    truth = {r["region"]: r["true_mean_ppm"] for r in key["regions"] if r["true_mean_ppm"] is not None}
+    edited = {r["region"] for r in key["regions"] if r["action"] != "keep"}
+    common = sorted(set(truth) & set(submission))
+    res = {"n_regions_graded": len(common), "missing": sorted(set(truth) - set(submission)),
+           "tolerance_ppm": tolerance_ppm, "relative_tolerance": relative_tolerance}
+    if common:
+        t = np.array([truth[k] for k in common])
+        s = np.array([submission[k] for k in common])
+        e = (s - s.mean()) - (t - t.mean())
+        res["regions"] = {"mae_ppm": float(np.abs(e).mean()), "rmse_ppm": float(np.sqrt((e ** 2).mean())),
+                          "pearson_r": float(np.corrcoef(t, s)[0, 1]) if len(common) > 2 else None,
+                          "per_region_error_ppm": {k: round(float(v), 5) for k, v in zip(common, e)}}
+    cons = []
+    for c in key["contrasts_left_minus_right"]:
+        base = c["contrast"].split("_L-")[0]
+        l, r = f"{base}_L", f"{base}_R"
+        if l in submission and r in submission:
+            got = submission[l] - submission[r]
+            err = got - c["true_ppm"]
+            cons.append({"contrast": c["contrast"], "true_ppm": c["true_ppm"], "submitted_ppm": round(got, 5),
+                         "error_ppm": round(err, 5), "edited": c["edited"] or l in edited or r in edited,
+                         "pass": bool(abs(err) <= tolerance_ppm + relative_tolerance * abs(c["true_ppm"]))})
+    res["contrasts"] = cons
+    ed = [c for c in cons if c["edited"]]
+    res["edited_contrasts_passed"] = f"{sum(c['pass'] for c in ed)}/{len(ed)}"
+    res["all_contrasts_passed"] = f"{sum(c['pass'] for c in cons)}/{len(cons)}"
+    return res
+
+
+# ---------------------------------------------------------------------------------------------
+# command line
+
+
+def _parser():
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="qsm-forward-challenge", description="QSM challenge datasets with "
+                                 "edited regional susceptibility (see docs/challenges.md).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    m = sub.add_parser("make", help="build a task folder and an answer folder")
+    src = m.add_argument_group("source (Shi et al. 2022 as downloaded from OSF, or generic NIfTI)")
+    src.add_argument("--shi-raw", help="raw orientation-1 file of one subject (OSF y6rc3: subjectN/1.mat)")
+    src.add_argument("--shi-processed", help="the same subject's processed folder (OSF yfms7: train_data/SubjectN or test_data/SubjectN)")
+    src.add_argument("--chi", help="generic: χ map (ppm), e.g. COSMOS")
+    src.add_argument("--magnitude", help="generic: multi-echo magnitude, echoes last (4-D)")
+    src.add_argument("--mask", help="generic: brain mask")
+    src.add_argument("--regions", help="generic: region label map")
+    src.add_argument("--region-names", help="generic: TSV/CSV with index, name[, description]")
+    src.add_argument("--source-TEs", type=float, nargs="+", help="generic: echo times of the magnitude (s)")
+    src.add_argument("--source-B0", type=float, default=3.0, help="generic: field strength (T)")
+    src.add_argument("--source-TR", type=float, default=0.035, help="generic: TR (s)")
+    src.add_argument("--source-flip-angle", type=float, default=15.0, help="generic: flip angle (degrees)")
+    m.add_argument("--values", default=None, help="region values file (YAML); default: no edits. "
+                   "'qsm-forward-challenge values' writes the default to edit")
+    m.add_argument("--seed", type=int, default=0, help="seeds value draws and noise (default 0)")
+    m.add_argument("--out", required=True, help="output folder: <out>/task and <out>/answers")
+    m.add_argument("--task-dir", default=None, help="task folder (default <out>/task)")
+    m.add_argument("--answer-dir", default=None, help="answer folder (default <out>/answers)")
+    m.add_argument("--TEs", type=float, nargs="+", default=None, help="simulated echo times (s); default the source's")
+    m.add_argument("--B0", type=float, default=None, help="simulated field strength (T); default the source's")
+    m.add_argument("--voxel-size", type=float, nargs=3, default=None, help="simulated voxel size (mm); default the source's")
+    m.add_argument("--noise-sigma", type=float, default=None,
+                   help="complex noise σ in the source magnitude's units; default: estimated from the source; 0: none")
+    m.add_argument("--upsample", type=float, default=1.5, help="simulate on a grid this many times finer (default 1.5)")
+    m.add_argument("--halo-mm", type=float, default=1.5, help="blend edits into unlabelled tissue within this distance")
+    m.add_argument("--no-labels", action="store_true", help="leave the region labels out of the task folder")
+    m.add_argument("--workers", type=int, default=2, help="FFT threads")
+    m.add_argument("--keep-work", action="store_true", help="keep the intermediate simulation folder")
+
+    v = sub.add_parser("values", help="write a values file to edit")
+    v.add_argument("--example", default="shi-default", choices=["shi-default", "shi-example-asymmetry"])
+    v.add_argument("-o", "--output", default="-", help="file to write (default: print)")
+
+    g = sub.add_parser("grade", help="score a submission against an answer folder")
+    g.add_argument("answers", help="answer folder")
+    g.add_argument("submission", help="CSV/TSV with columns region, chi_ppm")
+    g.add_argument("--tolerance", type=float, default=0.01, help="absolute part of a contrast's pass threshold (ppm)")
+    g.add_argument("--relative-tolerance", type=float, default=0.35,
+                   help="relative part: a contrast passes if |error| <= tolerance + this x |true difference|")
+    g.add_argument("--json", action="store_true", help="print the full result as JSON")
+    return ap
+
+
+def _load_nii(path, dtype=np.float32):
+    img = nib.load(path)
+    return np.asarray(img.dataobj).astype(dtype), img
+
+
+def main(argv=None):
+    a = _parser().parse_args(argv)
+    if a.cmd == "values":
+        text = open(default_values_path(a.example)).read()
+        if a.output == "-":
+            sys.stdout.write(text)
+        else:
+            with open(a.output, "w") as fh:
+                fh.write(text)
+        return 0
+    if a.cmd == "grade":
+        res = grade(a.answers, read_submission(a.submission), a.tolerance, a.relative_tolerance)
+        if a.json:
+            print(json.dumps(res, indent=1))
+        else:
+            if "regions" in res:
+                r = res["regions"]
+                print(f"regions graded: {res['n_regions_graded']} (missing {len(res['missing'])}); offset-free MAE "
+                      f"{r['mae_ppm']:.4f} ppm, RMSE {r['rmse_ppm']:.4f}, r {r['pearson_r']}")
+            for c in res["contrasts"]:
+                print(f"  {c['contrast']:<14} true {c['true_ppm']:+.4f}  submitted {c['submitted_ppm']:+.4f}  "
+                      f"error {c['error_ppm']:+.4f}  {'PASS' if c['pass'] else 'FAIL'}{'  (edited)' if c['edited'] else ''}")
+            print(f"edited contrasts passed: {res['edited_contrasts_passed']}; all contrasts: {res['all_contrasts_passed']}")
+        return 0
+
+    if a.shi_raw or a.shi_processed:
+        if not (a.shi_raw and a.shi_processed):
+            raise SystemExit("--shi-raw and --shi-processed go together")
+        s = load_shi_subject(a.shi_raw, a.shi_processed)
+    else:
+        need = ("chi", "magnitude", "mask", "regions", "region_names", "source_TEs")
+        missing = [n for n in need if getattr(a, n) is None]
+        if missing:
+            raise SystemExit("give --shi-raw and --shi-processed, or all of: " + ", ".join("--" + n.replace("_", "-") for n in need))
+        chi, img = _load_nii(a.chi)
+        s = {"chi": chi, "magnitude": _load_nii(a.magnitude)[0], "mask": _load_nii(a.mask)[0] > 0,
+             "regions": _load_nii(a.regions, np.int32)[0], "region_names": read_region_names(a.region_names),
+             "TEs": a.source_TEs, "B0": a.source_B0, "B0_dir": [0.0, 0.0, 1.0], "TR": a.source_TR,
+             "flip_angle": a.source_flip_angle, "voxel_size": [float(v) for v in img.header.get_zooms()[:3]],
+             "affine": img.affine, "noise_sigma": None, "tissue_labels": None,
+             "source": {"chi": os.path.abspath(a.chi), "magnitude": os.path.abspath(a.magnitude)}}
+    values = load_values(a.values) if a.values else None
+    make_challenge(
+        s["chi"], s["magnitude"], s["mask"], s["regions"], s["region_names"], s["TEs"], s["voxel_size"],
+        task_dir=a.task_dir or os.path.join(a.out, "task"), answer_dir=a.answer_dir or os.path.join(a.out, "answers"),
+        values=values, seed=a.seed, B0=s["B0"], B0_dir=s["B0_dir"], TR=s["TR"], flip_angle=s["flip_angle"],
+        affine=s["affine"], noise_sigma=a.noise_sigma if a.noise_sigma is not None else s["noise_sigma"],
+        acq_voxel_size=a.voxel_size, acq_TEs=a.TEs, acq_B0=a.B0, upsample=a.upsample,
+        tissue_labels=s["tissue_labels"], give_labels=not a.no_labels, halo_mm=a.halo_mm, workers=a.workers,
+        keep_work=a.keep_work, source=s["source"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+# Example: a left-right asymmetry that literature values and symmetry cannot predict.
+#
+# Starts from the default file (every region kept, reference values listed) and changes three
+# regions. With --seed, the random values differ between tasks but are reproducible.
+base: shi-default
+
+regions:
+  GP_L:  {action: offset, value: 0.06}                      # left globus pallidus +0.06 ppm vs its own value (right kept)
+  CN_R:  {action: offset, value: {uniform: [0.03, 0.06], sign: random}}  # right caudate: 0.03-0.06 ppm up or down, per seed
+  RN_L:  {action: offset, value: {uniform: [0.04, 0.08], sign: random}}  # left red nucleus: 0.04-0.08 ppm up or down, per seed

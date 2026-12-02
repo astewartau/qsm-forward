@@ -6,7 +6,7 @@ setup(
     setup_requires=['setuptools-scm'],
     packages=find_packages(),
     include_package_data=True,
-    package_data={ 'qsm_forward': ['label.json'] },
+    package_data={ 'qsm_forward': ['label.json', 'challenge_values/*.yaml'] },
     url='https://github.com/astewartau/qsm-forward',
     author='Ashley Stewart',
     description='A forward-model simulation for Quantitative Susceptibility Mapping',
@@ -19,6 +19,8 @@ setup(
         'nilearn',
         'dipy',
         'PyWavelets',
+        'h5py',
+        'PyYAML',
     ],
     classifiers=[
         'Development Status :: 4 - Beta',
@@ -28,7 +30,10 @@ setup(
         'Programming Language :: Python :: 3.8',
     ],
     entry_points={
-        'console_scripts': ['qsm-forward=qsm_forward.main:main'],
+        'console_scripts': [
+            'qsm-forward=qsm_forward.main:main',
+            'qsm-forward-challenge=qsm_forward.challenge:main',
+        ],
     },
 )
 
