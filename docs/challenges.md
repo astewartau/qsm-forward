@@ -120,7 +120,7 @@ base: shi-default
 regions:
   GP_L:  {action: offset, value: 0.06}                      # left pallidum +0.06 ppm (right kept)
   CN_R:  {action: offset, value: {uniform: [0.03, 0.06], sign: random}}  # right caudate: 0.03-0.06 ppm up or down
-  RN_L:  {action: set, value: {uniform: [0.02, 0.14]}}      # left red nucleus: random mean per seed
+  RN_L:  {action: offset, value: {uniform: [0.04, 0.08], sign: random}}  # left red nucleus: 0.04-0.08 ppm up or down
 ```
 
 **Reference values.** `reference_ppm` is the region's mean χ over the 8 Shi subjects' COSMOS
@@ -141,14 +141,15 @@ Give the solver the task folder and a prompt such as:
 ## 6. Grade
 
 ```bash
-qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv --tolerance 0.02
+qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv
 ```
 
 `submission.csv` has the columns `region,chi_ppm` (one row per region, with names as in the
 `.tsv`). The grade does not depend on the χ reference:
 
-- **Left-right differences** (`GP_L − GP_R`, …): each passes if its error is within `--tolerance`
-  ppm. The edited ones are the ones that matter. A solver that assumes symmetry or copies
+- **Left-right differences** (`GP_L − GP_R`, …): each passes if its error is within
+  `--tolerance` (default 0.01 ppm) plus `--relative-tolerance` (default 0.35) times the true
+  difference. The relative part allows for the 10-35 % contrast loss of typical QSM pipelines. The edited ones are the ones that matter. A solver that assumes symmetry or copies
   literature values gets them wrong. `edited contrasts passed: 1/1` is the headline.
 - **Region means after removing the overall offset**: the mean over the graded regions is
   subtracted from both the submission and the truth, then MAE, RMSE and Pearson r are reported.
@@ -161,13 +162,11 @@ For robust results:
 - make several tasks from different subjects and seeds;
 - use random values for the edits, so no fixed pattern repeats;
 - include edits of either sign and on either side;
-- keep every edit well above the tolerance (at least about 2x, e.g. 0.04 ppm or more with
-  `--tolerance 0.02`), so a solver that assumes left = right cannot pass by luck.
+- make every edit at least about 0.04 ppm, as an `offset` with `sign: random` rather than a `set`
+  to a random value. A `set` value can land close to the other side's value, and a solver that
+  assumes left = right then passes that contrast by luck.
 
-Typical QSM pipelines underestimate contrast by 10-30 %, so a much tighter tolerance would also fail
-good reconstructions.
-
-**Example** (Shi subject 1, the asymmetry example file, seed 7):
+**Example** (Shi subject 1, the asymmetry example file, seed 7, default tolerances):
 
 | Submission | Edited contrasts passed | All contrasts | Offset-free MAE | r |
 |---|---|---|---|---|

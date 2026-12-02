@@ -581,12 +581,13 @@ def read_submission(path: str) -> dict:
     return out
 
 
-def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.02) -> dict:
+def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.01, relative_tolerance: float = 0.35) -> dict:
     """Score region means against the answer key, without depending on the χ reference.
 
     - ``contrasts``: each left - right difference (bilateral regions present in both); a contrast
-      passes if its error is within ``tolerance_ppm``. Edited contrasts are the ones that cannot be
-      guessed from left-right symmetry or literature values.
+      passes if |error| <= ``tolerance_ppm`` + ``relative_tolerance`` x |true difference| (QSM
+      reconstructions typically underestimate contrast by 10-35 %). Edited contrasts are the ones
+      that cannot be guessed from left-right symmetry or literature values.
     - ``regions``: errors after removing the mean over the graded regions from both sides (so any
       constant reference offset cancels): MAE, RMSE and Pearson r.
     """
@@ -595,7 +596,7 @@ def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.02) -> dic
     edited = {r["region"] for r in key["regions"] if r["action"] != "keep"}
     common = sorted(set(truth) & set(submission))
     res = {"n_regions_graded": len(common), "missing": sorted(set(truth) - set(submission)),
-           "tolerance_ppm": tolerance_ppm}
+           "tolerance_ppm": tolerance_ppm, "relative_tolerance": relative_tolerance}
     if common:
         t = np.array([truth[k] for k in common])
         s = np.array([submission[k] for k in common])
@@ -612,7 +613,7 @@ def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.02) -> dic
             err = got - c["true_ppm"]
             cons.append({"contrast": c["contrast"], "true_ppm": c["true_ppm"], "submitted_ppm": round(got, 5),
                          "error_ppm": round(err, 5), "edited": c["edited"] or l in edited or r in edited,
-                         "pass": bool(abs(err) <= tolerance_ppm)})
+                         "pass": bool(abs(err) <= tolerance_ppm + relative_tolerance * abs(c["true_ppm"]))})
     res["contrasts"] = cons
     ed = [c for c in cons if c["edited"]]
     res["edited_contrasts_passed"] = f"{sum(c['pass'] for c in ed)}/{len(ed)}"
@@ -668,7 +669,9 @@ def _parser():
     g = sub.add_parser("grade", help="score a submission against an answer folder")
     g.add_argument("answers", help="answer folder")
     g.add_argument("submission", help="CSV/TSV with columns region, chi_ppm")
-    g.add_argument("--tolerance", type=float, default=0.02, help="pass threshold for a contrast's error (ppm)")
+    g.add_argument("--tolerance", type=float, default=0.01, help="absolute part of a contrast's pass threshold (ppm)")
+    g.add_argument("--relative-tolerance", type=float, default=0.35,
+                   help="relative part: a contrast passes if |error| <= tolerance + this x |true difference|")
     g.add_argument("--json", action="store_true", help="print the full result as JSON")
     return ap
 
@@ -689,7 +692,7 @@ def main(argv=None):
                 fh.write(text)
         return 0
     if a.cmd == "grade":
-        res = grade(a.answers, read_submission(a.submission), a.tolerance)
+        res = grade(a.answers, read_submission(a.submission), a.tolerance, a.relative_tolerance)
         if a.json:
             print(json.dumps(res, indent=1))
         else:
