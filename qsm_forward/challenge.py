@@ -187,7 +187,7 @@ def read_region_names(path: str) -> dict:
 
 def default_values_path(name: str = "shi-default") -> str:
     """Path of a values file shipped with the package (``shi-default``, ``shi-example-asymmetry``)."""
-    return os.path.join(os.path.dirname(__file__), "data", "challenge", f"regions-{name}.yaml")
+    return os.path.join(os.path.dirname(__file__), "challenge_values", f"regions-{name}.yaml")
 
 
 def load_values(path: str) -> dict:

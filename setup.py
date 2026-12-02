@@ -6,7 +6,7 @@ setup(
     setup_requires=['setuptools-scm'],
     packages=find_packages(),
     include_package_data=True,
-    package_data={ 'qsm_forward': ['label.json', 'data/challenge/*.yaml'] },
+    package_data={ 'qsm_forward': ['label.json', 'challenge_values/*.yaml'] },
     url='https://github.com/astewartau/qsm-forward',
     author='Ashley Stewart',
     description='A forward-model simulation for Quantitative Susceptibility Mapping',
