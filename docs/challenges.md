@@ -222,12 +222,28 @@ qsm-forward-challenge grade cases/c001/answers --chi-map solver_chi.nii.gz
 notebook [`notebooks/03-hidden-truth-case.ipynb`](../notebooks/03-hidden-truth-case.ipynb) runs these
 steps from Python, reconstructs the task with QSMxT and grades it.
 
-The `standard` preset shifts one side of 6 of the 11 larger nuclei by 0.04-0.10 ppm, up or down, and adds 4
+The `standard` preset shifts one side of 6 structures by 0.05-0.10 ppm, up or down, and adds 6
 small ellipsoids (radius 2.5-4 mm, 0.15-0.40 ppm above or below the tissue around them) in deep white matter, at
-least 15 mm from the brain edge and 6 mm from the nuclei. Both signs of spot get the same R2* increase (iron and
-calcium both raise R2*), so the magnitude shows where a spot is but not its sign; the edited nuclei get the
-fitted R2* coupling above. Other presets: `regions`, `intact` (no edits; with the same seed, the unedited twin
-with the same noise). The task has no label map unless `--with-labels` is given. From Python:
+least 15 mm from the brain edge and 6 mm from the labelled regions: 12 hidden features. The structures come from
+the larger nuclei of the Shi atlas (putamen, caudate, accumbens, pallidum, substantia nigra, red nucleus, four
+thalamic nuclei, dentate) or, with SynthSeg labels, caudate, putamen, pallidum, thalamus, accumbens,
+hippocampus, amygdala and ventral diencephalon. The edited structures are chosen so that their regions (both
+sides) do not touch the regions of another edited structure in the label map (no voxel among the 26 neighbours
+of another's): an edit next to another one is reconstructed with part of its neighbour's change. When fewer
+than 6 such structures fit, extra spots keep the total at 12, so the direction test below has enough features.
+
+The edit size follows from what the grading needs: the edit must set the direction of the left-right
+difference against the head's own asymmetry, and what is left must show through a reconstruction's error
+and contrast loss. Its smallest value is |a| + e / k, with a = 0.0092 ppm (95th percentile of the left-right
+difference of unedited regions on warped heads), e = 0.0149 ppm (95th percentile of QSMxT iLSQR and RTS
+errors on those differences; 17 runs on 7 Shi and MIRROR cases) and k = 0.39 (5th percentile of the deep grey
+matter slope over 4,127 full QSM-CI pipelines): 0.047, rounded up to 0.05 ppm.
+
+Both signs of spot get the same R2* increase (iron and calcium both raise R2*), so the magnitude shows where a
+spot is but not its sign; the edited nuclei get the fitted R2* coupling above. Other presets: `regions`, `intact`
+(no edits; with the same seed, the unedited twin with the same noise). `--noise-seed N` draws the noise from its
+own seed (the same case with new noise: a noise replicate) and `--noise-sigma 0` makes the noiseless twin. The
+task has no label map unless `--with-labels` is given. From Python:
 `qsm_forward.cases.make_case(out, seed=None, augmentations=..., shi_raw=..., shi_processed=...)`.
 
 **Keep the seed secret.** A short seed can be recovered by matching the noise in the air of the task images,
@@ -246,6 +262,12 @@ linearity on its own simulated head (47 of 50 dipole inversions within |1 − sl
 map, the reference values and maps on the wrong scale or sign passed at most 3 of 9-11 checks. MEDI in
 QSMxT needs evenly spaced echoes, which the Shi protocol does not have: use `--TEs` with even spacing to
 make cases MEDI can run on.
+
+`grade` also reports, as information (not part of pass/fail), what a tiered grading would use: for each
+hidden feature (edited left-right difference or spot contrast) whether the measured sign matches the true one,
+k of n with the one-sided binomial p of k or more by chance, and E, the NRMSE of the hidden features
+(sqrt(Σ(measured − true)² / Σ true²); 0 is perfect, 1 is a map without the features), pooled and for edits
+and spots separately. A feature the answer does not give counts as measured 0 with the wrong sign.
 
 ## Warped heads (on by default for cases)
 
@@ -280,7 +302,9 @@ edits to that head:
 
 Every draw (warp, class values, texture factors and coefficients) is in `answers/head.json`, and
 none of it is printed. The unedited twin (`--augmentations intact`, same seed) has the same head.
-`--no-warp` simulates the subject's own head and COSMOS χ, as before. To look at heads without
+`--no-warp` simulates the subject's own head and COSMOS χ, as before; on a head without a χ map
+(a BIDS or NIfTI source) it keeps the head's anatomy and redraws the values and texture, and
+`grading_spec.json` records `warped: false, values_redrawn: true`. To look at heads without
 simulating them:
 
 ```bash
@@ -359,30 +383,39 @@ model = heads.pool_texture_fits(fits, "my-model")      # then generate_head(...,
 
 ### Other source heads
 
-Any multi-echo GRE head can be a source, with or without a χ map:
+Any multi-echo GRE head can be a source, with or without a χ map. From the command line, a BIDS
+multi-echo GRE (`*_echo-N_part-{mag,phase}_MEGRE` with sidecars) and a label map on its grid:
+
+```bash
+qsmxt segment bids/sub-01/anat/sub-01_echo-1_part-mag_MEGRE.nii.gz -o synthseg.nii.gz   # SynthSeg
+qsm-forward-challenge case --bids bids --bids-subject 01 --labels synthseg.nii.gz --out cases/c001
+```
+
+(`--bids-session`, `--bids-acq`, `--bids-run` pick one run; `--magnitude`, `--phase` and
+`--source-TEs` take NIfTI files instead.) From Python:
 
 ```python
 from qsm_forward import cases, heads
 src = heads.load_nifti_head("mag4d.nii.gz", TEs=[0.0045, 0.0105, 0.0165, 0.0225, 0.0285], B0=3,
-                            mask="brain_mask.nii.gz", labels="synthseg.nii.gz", phase="phase4d.nii.gz")
+                            labels="synthseg.nii.gz", phase="phase4d.nii.gz")
+# or heads.load_bids_head("bids", "01", "synthseg.nii.gz")
 cases.make_case("cases/c001", source_head=src)              # marques texture; edits on SynthSeg regions
 ```
 
 | Input | Needed? | What it is used for |
 |---|---|---|
 | multi-echo magnitude (≥ 2 echoes) and echo times, B0 | required | R2* for the texture, the head model outside the brain, M0 |
-| brain mask | required | where the truth is defined |
-| label map + mapping (SynthSeg built in) | required (Shi: optional, falls back to `gre_classes`) | tissue classes; with SynthSeg also the regions cases edit and grade (caudate, putamen, pallidum, thalamus, accumbens, hippocampus, amygdala; left and right) |
-| multi-echo phase, or an unwrapped total field map (ppm) | strongly advised | the trust weight; without it the R2* raised near the sinuses becomes χ texture there |
+| label map + mapping (SynthSeg built in) | required (Shi: optional, falls back to `gre_classes`) | tissue classes; with SynthSeg also the regions cases edit and grade (caudate, putamen, pallidum, thalamus, accumbens, hippocampus, amygdala, ventral diencephalon; left and right) |
+| brain mask | optional (default: the outline of the label map) | where the truth is defined. A mask larger than the label map leaves unlabelled voxels (16-21 % of an HD-BET mask on MIRROR heads), which get no anatomical χ |
+| multi-echo phase, or an unwrapped total field map (ppm) | strongly advised | the trust weight; without it the R2* raised near the sinuses becomes χ texture there. Scanner integer phase is scaled to radians automatically |
 | R1 map (s⁻¹) | optional | an R1 term, when the texture model has R1 coefficients (fit one with `fit_source_texture` on data with χ, R2* and R1; the shipped model has none) |
 | χ map (ppm) | optional | class offsets from the head itself (without it: the Shi medians), `--texture chi`, and fitting texture coefficients |
 | region map with names | optional | regions to edit and grade, other than the SynthSeg ones |
 
 Example: the MIRROR multi-echo GRE scans (OpenNeuro ds008825, CC0; 25 heads, 3 T, 5 echoes, 1 mm)
-have magnitude and phase but no χ map. Run SynthSeg on the first echo and a brain extraction
-(e.g. HD-BET), resample both to the GRE grid, and load each head with `load_nifti_head` (the phase
-in radians, or `phase_scale=np.pi / 4096` for Siemens integers). Cases from these heads use the
-`marques` texture and the Shi class offsets as centres; `--texture chi` needs a χ map.
+have magnitude and phase but no χ map. Run SynthSeg on the first echo (on the GRE grid) and use
+`case --bids`. Cases from these heads use the `marques` texture and the Shi class offsets as
+centres; `--texture chi` needs a χ map.
 
 ### Caveats
 
