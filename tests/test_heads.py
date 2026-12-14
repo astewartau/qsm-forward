@@ -310,3 +310,84 @@ def test_cli_flags(tmp_path):
     # a missing Shi file or label map stops before anything is loaded
     assert challenge.main(["head", "--shi-raw", str(tmp_path / "x.mat"), "--shi-processed", str(tmp_path),
                            "--out", str(tmp_path / "h")]) == 2
+
+
+def test_no_warp_on_a_head_without_chi(tmp_path):
+    """--no-warp on a head without χ keeps the anatomy and redraws the values; the answers say so."""
+    from qsm_forward import cases
+    src = _source(with_chi=False)
+    kw = dict(source_head=src, noise_sigma=0.0, upsample=1.0, log=lambda *a: None)
+    c = cases.make_case(str(tmp_path / "c"), 9, "intact", warp=False, **kw)
+    spec = json.load(open(tmp_path / "c" / "answers" / "grading_spec.json"))
+    assert spec["head"]["warped"] is False and spec["head"]["values_redrawn"] is True
+    assert c["head"]["warp"] is False and "warp_params" not in c["head"]
+    # head_options warp=False is recorded the same way
+    cases.make_case(str(tmp_path / "d"), 9, "intact", head_options={"warp": False}, **kw)
+    assert json.load(open(tmp_path / "d" / "answers" / "grading_spec.json"))["head"]["warped"] is False
+
+
+def test_noise_replicates_and_noiseless_twin(tmp_path):
+    """noise_seed gives the same truth with new noise; noise_sigma=0 the noiseless twin."""
+    import nibabel as nib
+    from qsm_forward import cases
+    src = _source()
+    aug = {"region_offsets": {"count": 1, "size_ppm": [0.06, 0.06]}}
+    kw = dict(source_head=src, upsample=1.0, log=lambda *a: None, cache_subject=True)
+    a = cases.make_case(str(tmp_path / "a"), 9, aug, **kw)
+    b = cases.make_case(str(tmp_path / "b"), 9, aug, noise_seed=1, **kw)
+    c = cases.make_case(str(tmp_path / "c"), 9, aug, noise_seed=1, **kw)
+    z = cases.make_case(str(tmp_path / "z"), 9, aug, noise_sigma=0.0, **kw)
+    ld = lambda d, f: np.asarray(nib.load(str(tmp_path / d / f)).dataobj)
+    for d in "bcz":
+        assert np.array_equal(ld("a", "answers/chi.nii.gz"), ld(d, "answers/chi.nii.gz"))
+    echo = "task/sub-01/anat/sub-01_echo-1_part-mag_MEGRE.nii.gz"
+    assert not np.array_equal(ld("a", echo), ld("b", echo)) and np.array_equal(ld("b", echo), ld("c", echo))
+    assert json.load(open(tmp_path / "b" / "answers" / "grading_spec.json"))["noise_seed"] == 1
+    assert json.load(open(tmp_path / "z" / "answers" / "generation.json"))["noise_sigma"] == 0.0
+    assert a["plan"]["values"] == z["plan"]["values"]
+
+
+def _write_bids(root, src, sub="01", integer_phase=True):
+    import nibabel as nib
+    anat = root / f"sub-{sub}" / "anat"
+    anat.mkdir(parents=True)
+    aff = np.diag(list(VOX) + [1.0])
+    for e, t in enumerate(src.TEs, 1):
+        stem = anat / f"sub-{sub}_echo-{e}_part-"
+        ph = src.phase[..., e - 1]
+        if integer_phase:
+            ph = np.round(ph / np.pi * 4096).clip(-4096, 4095).astype(np.int16)
+        nib.save(nib.Nifti1Image(src.magnitude[..., e - 1], aff), f"{stem}mag_MEGRE.nii.gz")
+        nib.save(nib.Nifti1Image(ph, aff), f"{stem}phase_MEGRE.nii.gz")
+        for part in ("mag", "phase"):
+            json.dump({"EchoTime": t, "MagneticFieldStrength": 3, "RepetitionTime": 0.03, "FlipAngle": 12},
+                      open(f"{stem}{part}_MEGRE.json", "w"))
+    lab = root / f"sub-{sub}-synthseg.nii.gz"
+    nib.save(nib.Nifti1Image(src.labels.astype(np.int16), aff), str(lab))
+    return str(lab)
+
+
+def test_bids_head_and_case_cli(tmp_path):
+    """A BIDS multi-echo GRE with a SynthSeg label map is a source head: the protocol comes from the
+    sidecars, Siemens integer phase is scaled, and the mask is the label outline by default."""
+    src = _source(with_chi=False)
+    lab = _write_bids(tmp_path / "bids", src)
+    h = heads.load_bids_head(str(tmp_path / "bids"), "01", lab)
+    assert h.TEs == TES and h.TR == 0.03 and h.flip_angle == 12
+    assert h.source["phase_scale"] == pytest.approx(np.pi / 4096)
+    assert np.abs(np.angle(np.exp(1j * (h.phase - src.phase)))).max() < 2e-3
+    assert np.array_equal(h.mask, heads.label_mask(src.labels)) and h.mask.sum() == (src.labels > 0).sum()
+    assert heads.auto_phase_scale(src.phase) is None
+    with pytest.raises(InputError):
+        heads.find_bids_gre(str(tmp_path / "bids"), "02")
+    out = tmp_path / "case"
+    assert challenge.main(["case", "--bids", str(tmp_path / "bids"), "--bids-subject", "01", "--labels", lab,
+                           "--out", str(out), "--seed", "5", "--no-warp", "--augmentations", "intact",
+                           "--noise-sigma", "0"]) == 0
+    spec = json.load(open(out / "answers" / "grading_spec.json"))
+    assert spec["head"] == {"warped": False, "values_redrawn": True, "texture": "marques", "details": "head.json"}
+    # a BIDS source without labels, or two sources at once, is refused
+    assert challenge.main(["case", "--bids", str(tmp_path / "bids"), "--bids-subject", "01", "--out",
+                           str(tmp_path / "x")]) == 2
+    assert challenge.main(["case", "--bids", str(tmp_path / "bids"), "--bids-subject", "01", "--labels", lab,
+                           "--shi-raw", "r", "--shi-processed", "p", "--out", str(tmp_path / "y")]) == 2

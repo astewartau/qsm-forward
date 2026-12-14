@@ -15,8 +15,9 @@ def test_draws_are_seeded_and_signed():
     b = cases.draw_augmentations(challenge.SHI_ATLAS, "standard", 3)
     c = cases.draw_augmentations(challenge.SHI_ATLAS, "standard", 4)
     assert a["values"] == b["values"] and a["values"] != c["values"]
-    assert len(a["values"]["regions"]) == 6 and len(a["sources"]) == 4
-    assert all(0.04 <= abs(e["value"]) <= 0.10 for e in a["values"]["regions"].values())
+    assert len(a["values"]["regions"]) == 6 and len(a["sources"]) == 6
+    lo, hi = cases.EDIT_SIZE_PPM
+    assert all(lo <= abs(e["value"]) <= hi for e in a["values"]["regions"].values())
     signs = {np.sign(e["value"]) for s in range(10)
              for e in cases.draw_augmentations(challenge.SHI_ATLAS, "standard", s)["values"]["regions"].values()}
     assert signs == {-1.0, 1.0}
@@ -27,6 +28,50 @@ def test_draws_are_seeded_and_signed():
     assert cases.draw_augmentations(challenge.SHI_ATLAS, "intact", 3)["values"] is None
     with pytest.raises(ValueError):
         cases.draw_augmentations(challenge.SHI_ATLAS, {"global_scale": 1.3}, 3)
+
+
+def _blocks():
+    """A label map of 2 x 4 blocks along x: A_L B_L C_L D_L | A_R B_R C_R D_R, where A touches B,
+    B touches C (both sides), C and D are apart, and the two sides are apart."""
+    names = {}
+    reg = np.zeros((40, 12, 12), np.int32)
+    k = 1
+    for side, x0 in (("L", 0), ("R", 22)):
+        for i, b in enumerate("ABCD"):
+            x = x0 + [0, 4, 8, 14][i]
+            reg[x:x + 4, 2:10, 2:10] = k
+            names[k] = (f"{b}_{side}", "")
+            k += 1
+    return reg, names
+
+
+def test_touching_pairs_and_non_touching_edits():
+    reg, names = _blocks()
+    lab = {n: k for k, (n, _) in names.items()}
+    pairs = cases.touching_pairs(reg)
+    assert (lab["A_L"], lab["B_L"]) in pairs and (lab["B_L"], lab["C_L"]) in pairs
+    assert (lab["C_L"], lab["D_L"]) not in pairs and (lab["D_L"], lab["A_R"]) not in pairs
+    reg2 = reg.copy()                  # C_L ends at x = 11, D_L starts at x = 14
+    reg2[12, 3, 3] = lab["C_L"]        # two voxels that meet only at a corner: touching counts
+    reg2[13, 4, 4] = lab["D_L"]        # all 26 neighbours
+    assert (lab["C_L"], lab["D_L"]) in cases.touching_pairs(reg2)
+    aug = {"region_offsets": {"count": 4, "size_ppm": [0.05, 0.1], "structures": ["A", "B", "C", "D"]},
+           "focal_sources": None}
+    for s in range(30):
+        plan = cases.draw_augmentations(names, aug, s, regions=reg)
+        bases = sorted(n[:-2] for n in plan["values"]["regions"])
+        # B touches A and C, so the edits are {A, C, D} or {B, D}
+        assert bases in (["A", "C", "D"], ["B", "D"]), bases
+    # without a label map every structure can be drawn
+    assert len(cases.draw_augmentations(names, aug, 1)["values"]["regions"]) == 4
+
+
+def test_focal_sources_make_up_the_hidden_features():
+    reg, names = _blocks()
+    aug = {"region_offsets": {"count": 6, "size_ppm": [0.05, 0.1], "structures": ["A", "B", "C", "D"]},
+           "focal_sources": {"count": 2, "radius_mm": [2.5, 3.0], "size_ppm": [0.2, 0.3]}, "min_features": 12}
+    plan = cases.draw_augmentations(names, aug, 5, regions=reg)
+    assert len(plan["values"]["regions"]) + len(plan["sources"]) == 12
 
 
 @pytest.fixture(scope="module")
@@ -151,6 +196,39 @@ def test_grade_case_truth_passes_and_cheats_fail(case, tmp_path):
     assert cases.grade_case(ans, submission=sub)["passed"]
     # the CLI path
     assert challenge.main(["grade", ans, "--chi-map", save(truth, "t.nii.gz")]) == 0
+
+
+def test_hidden_feature_directions_and_closeness(case, tmp_path, capsys):
+    ans = case[1]["answer_dir"]
+    img = nib.load(os.path.join(ans, "chi.nii.gz"))
+    truth = np.asarray(img.dataobj, np.float32)
+    mask = np.asarray(nib.load(os.path.join(ans, "mask.nii.gz")).dataobj) > 0
+
+    def grade(a, name):
+        p = str(tmp_path / name)
+        nib.save(nib.Nifti1Image(np.where(mask, a, 0).astype(np.float32), img.affine), p)
+        return cases.grade_case(ans, chi_map=p)
+
+    t = grade(truth + 0.01, "t.nii.gz")
+    kinds = sorted(f["kind"] for f in t["features"])
+    assert kinds == ["edit", "focal"] and t["direction"]["k"] == t["direction"]["n"] == 2
+    assert t["direction"]["p_binomial"] == pytest.approx(0.25)
+    assert t["closeness"]["E"] == pytest.approx(0.0, abs=1e-3)
+    half = grade(truth * 0.5, "h.nii.gz")
+    assert half["closeness"]["E"] == pytest.approx(0.5, abs=0.02) and half["direction"]["k"] == 2
+    neg = grade(-truth, "n.nii.gz")
+    assert neg["direction"]["k"] == 0 and neg["closeness"]["E"] == pytest.approx(2.0, abs=0.05)
+    assert neg["direction"]["p_binomial"] == pytest.approx(1.0)
+    flat = grade(np.where(mask, 0.001, 0), "f.nii.gz")          # no features: E = 1, directions wrong
+    assert flat["direction"]["k"] == 0 and flat["closeness"]["E"] == pytest.approx(1.0, abs=1e-3)
+    # region means only: the focal contrast is missing, counts as wrong and measured 0
+    sub = cases.grade_case(ans, submission=dict(t["measured_means_ppm"]))
+    foc = [f for f in sub["features"] if f["kind"] == "focal"]
+    assert foc and all(f["missing"] and not f["direction_correct"] for f in foc)
+    assert sub["direction"]["k"] == 1 and sub["closeness"]["E_focal"] is None
+    # the text report shows the directions and E as information
+    assert challenge.main(["grade", ans, "--chi-map", str(tmp_path / "t.nii.gz")]) == 0
+    assert "direction right for 2/2" in capsys.readouterr().out
 
 
 def test_r2star_follows_chi_edits(tmp_path):
