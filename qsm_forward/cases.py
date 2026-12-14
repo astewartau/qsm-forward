@@ -22,8 +22,9 @@ the region means against the truth after removing the mean.
 Python::
 
     from qsm_forward.cases import make_case, grade_case
-    case = make_case("cases/c001", seed=1, shi_raw="shi/raw/subject1/1.mat",
-                     shi_processed="shi/processed/train_data/Subject1")
+    from qsm_forward.cases import download_shi
+    paths = download_shi(1, "shi")       # shi/raw/subject1/1.mat and shi/processed/Subject1
+    case = make_case("cases/c001", **paths)
     # hand case["task_dir"] to the solver; it writes a χ map, e.g. chi.nii.gz
     result = grade_case(case["answer_dir"], chi_map="chi.nii.gz")
 
@@ -42,6 +43,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from . import challenge, phantoms
+from .checks import InputError
 
 # Each entry is drawn per case from the seed. Sizes are absolute (sign drawn separately).
 PRESETS = {
@@ -72,8 +74,8 @@ DEFAULT_EDIT_STRUCTURES = ("PU", "CN", "NAC", "GP", "SN", "RN", "MN", "IML", "LN
 # 47/50 dipole inversions and 95 % of 4,129 full pipelines within 0.6).
 DEFAULT_TOLERANCES = {
     # left-right difference of an edited region: |error| <= abs + rel * |true|
-    "contrast_abs_ppm": 0.015,
-    "contrast_rel": 0.40,
+    "contrast_abs_ppm": challenge.CONTRAST_TOLERANCE_PPM,     # 0.015
+    "contrast_rel": challenge.CONTRAST_TOLERANCE_REL,         # 0.40
     # focal source: measured contrast against the tissue 1-3 mm around it, as a fraction of the
     # true contrast measured the same way, and the sign must match
     "focal_ratio": [0.6, 1.4],
@@ -88,7 +90,8 @@ def _resolve_preset(augmentations):
         return copy.deepcopy(PRESETS["intact"])
     if isinstance(augmentations, str):
         if augmentations not in PRESETS:
-            raise KeyError(f"unknown augmentation preset {augmentations!r}; one of {sorted(PRESETS)}")
+            raise InputError(f"unknown augmentation preset {augmentations!r}; use one of {', '.join(sorted(PRESETS))} "
+                             f"or a YAML/JSON file with region_offsets and focal_sources")
         return copy.deepcopy(PRESETS[augmentations])
     out = copy.deepcopy(PRESETS["intact"])
     out.update(copy.deepcopy(augmentations))
@@ -102,7 +105,7 @@ def draw_augmentations(region_names: dict, augmentations, seed: int) -> dict:
     aug = _resolve_preset(augmentations)
     unknown = set(aug) - {"region_offsets", "focal_sources"}
     if unknown:
-        raise ValueError(f"unknown augmentations {sorted(unknown)}; use region_offsets and focal_sources")
+        raise InputError(f"unknown augmentations {sorted(unknown)}; use region_offsets and focal_sources")
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0x51CA5E]))
     plan = {"augmentations": aug, "values": None, "sources": []}
 
@@ -203,7 +206,7 @@ def new_seed() -> int:
 def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, dict, None] = "standard",
               shi_raw: Optional[str] = None, shi_processed: Optional[str] = None,
               subject: Optional[dict] = None, give_labels: bool = False, cache_subject: bool = False,
-              **challenge_kwargs) -> dict:
+              overwrite: bool = False, **challenge_kwargs) -> dict:
     """Make one hidden-truth case in ``out``: ``out/task`` (hand this to the solver) and
     ``out/answers`` (keep it). The source is a Shi et al. 2022 subject (``shi_raw`` +
     ``shi_processed``, see :func:`qsm_forward.challenge.load_shi_subject`) or a ``subject`` dict
@@ -215,8 +218,12 @@ def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, di
     The same source, augmentations and seed give the same case. A case made with
     ``augmentations="intact"`` and the same seed has the same noise draw: it is the unedited twin.
     ``seed=None`` draws a secret 128-bit seed (:func:`new_seed`); it is written to the answers only.
-    Returns the paths, the seed and the drawn plan.
+    ``out/task`` or ``out/answers`` that already hold files are an error unless ``overwrite`` (which
+    removes what an earlier case wrote there). Returns the paths, the seed and the drawn plan.
     """
+    _resolve_preset(augmentations)          # an unknown preset fails before the subject is loaded
+    task_dir, answer_dir = os.path.join(out, "task"), os.path.join(out, "answers")
+    challenge._check_outputs(task_dir, answer_dir, bool(overwrite), challenge_kwargs.get("log", print))
     if seed is None:
         seed = new_seed()
     if subject is None:
@@ -227,7 +234,6 @@ def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, di
         if cache_subject:
             _SUBJECT_CACHE[key] = subject
     plan = draw_augmentations(subject["region_names"], augmentations, seed)
-    task_dir, answer_dir = os.path.join(out, "task"), os.path.join(out, "answers")
     res = challenge.make_challenge(
         subject["chi"], subject["magnitude"], subject["mask"], subject["regions"], subject["region_names"],
         subject["TEs"], subject["voxel_size"], task_dir=task_dir, answer_dir=answer_dir, values=plan["values"],
@@ -311,7 +317,7 @@ def grade_case(answer_dir: str, chi_map: Optional[str] = None, submission: Optio
     """
     tol = dict(DEFAULT_TOLERANCES)
     tol.update(tolerances or {})
-    key = json.load(open(os.path.join(answer_dir, "answer_key.json")))
+    key = challenge.load_answer_key(answer_dir)
     rows = [r for r in key["regions"] if r["true_mean_ppm"] is not None]
     names = {int(r["label"]): r["region"] for r in rows}
     truth_means = {r["region"]: r["true_mean_ppm"] for r in rows}
