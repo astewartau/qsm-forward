@@ -79,6 +79,10 @@ SHI_ATLAS_TO_PHANTOM = {1: 3, 2: 3, 3: 1, 4: 1, 9: 2, 10: 2, 17: 4, 18: 4, 33: 5
 SHI_TR_S = 0.044
 SHI_FLIP_DEG = 20.0
 
+# R2* rise per ppm of χ across deep grey nuclei at 3 T (median over the 8 Shi subjects, class means;
+# qsm_forward/head_data/texture-model-shi-3T.json), when a subject has too few regions to fit its own
+R2STAR_CHI_SLOPE_DEFAULT = 136.0
+
 ACTIONS = ("keep", "set", "offset", "scale", "reference")
 TASK_SUBJECT = "01"
 
@@ -546,7 +550,12 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     # 2a. R2* follows the χ edits (iron raises both), with a slope fitted on this subject
     coupling = None
     if r2star_coupling and resolved:
-        coupling = fit_r2star_chi_slope(ph.R2star, chi_before, reg_ext, ph.mask)
+        try:
+            coupling = fit_r2star_chi_slope(ph.R2star, chi_before, reg_ext, ph.mask)
+        except ValueError:      # too few regions with enough voxels (small or heavily warped heads)
+            coupling = {"slope_per_ppm": R2STAR_CHI_SLOPE_DEFAULT, "fit": "default: too few regions to fit "
+                        "(median nuclei slope of the 8 Shi subjects at 3 T, scaled with B0)"}
+            coupling["slope_per_ppm"] = round(R2STAR_CHI_SLOPE_DEFAULT * float(B0) / 3.0, 3)
         sim_B0 = float(acq_B0 or B0)
         coupling.update(source_B0=float(B0), simulated_B0=sim_B0,
                         slope_applied_per_ppm=round(coupling["slope_per_ppm"] * sim_B0 / float(B0), 3))

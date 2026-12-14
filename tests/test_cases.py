@@ -39,7 +39,8 @@ def case(tmp_path_factory):
     aug = {"region_offsets": {"count": 2, "size_ppm": [0.05, 0.08]},
            "focal_sources": {"count": 1, "radius_mm": [2.5, 2.5], "size_ppm": [0.3, 0.3], "gap_mm": 1.0},
            }
-    kw = dict(subject=subject, source_edge_mm=4.0, source_region_gap_mm=1.5, log=lambda *a: None)
+    # warp=False: these tests are about the edits and grading; tests/test_heads.py covers warped heads
+    kw = dict(subject=subject, source_edge_mm=4.0, source_region_gap_mm=1.5, log=lambda *a: None, warp=False)
     labelled = cases.make_case(str(tmp / "c"), 7, aug, give_labels=True, **kw)
     plain = cases.make_case(str(tmp / "p"), None, aug, **kw)          # defaults: secret seed, no labels
     return labelled, plain
@@ -235,3 +236,15 @@ def test_make_warns_on_a_used_folder_and_overwrite_clears_old_echoes(tmp_path):
     challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, acq_TEs=TES[:2], overwrite=True, **kw)
     assert sorted(os.listdir(anat)) == sorted(f"sub-01_echo-{i}_part-{p}_MEGRE.{x}" for i in (1, 2)
                                               for p in ("mag", "phase") for x in ("nii.gz", "json"))
+
+
+def test_r2star_coupling_falls_back_without_enough_regions(tmp_path):
+    chi, mag, brain, regions = _head()
+    regions = np.where(regions == 1, 1, 0)         # one region: no slope can be fitted
+    vp = tmp_path / "v.yaml"
+    vp.write_text("regions:\n  GP_L: {action: offset, value: 0.1}\n")
+    o = challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, task_dir=str(tmp_path / "t"),
+                                 answer_dir=str(tmp_path / "a"), values=challenge.load_values(str(vp)), seed=1,
+                                 noise_sigma=0.0, upsample=1.0, log=lambda *a: None)
+    cp = o["generation"]["r2star_coupling"]
+    assert cp["slope_per_ppm"] == challenge.R2STAR_CHI_SLOPE_DEFAULT and cp["fit"].startswith("default")
