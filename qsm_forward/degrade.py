@@ -11,7 +11,7 @@ Levels (:data:`LEVELS`, parameters in :data:`LEVEL_PARAMS`):
 
   L0  oracle: the ground truth (nothing is written; the phantom's own files are L0).
   L1  measurement noise only. One realisation of per-echo phase noise, drawn from the dataset's
-      SNR (sigma_i = max|S_i| / PeakSNR, qsm-forward's ``add_noise``) and the shipped magnitudes, is
+      SNR (one SD for all echoes, max|S_1| / PeakSNR, as qsm-forward simulates) and the shipped magnitudes, is
       propagated analytically through the inverse-variance-weighted multi-echo field fit (through
       the origin): the ideal field noise n_f. Real field steps leave more, and correlated, noise
       (phase-offset removal and echo combination spread each voxel's phase noise), so n_f is shaped
@@ -317,12 +317,16 @@ def uniform_field(mask, voxel, b0_dir=(0.0, 0.0, 1.0)):
 
 # ---------------------------------------------------------------- measurement noise
 
-def echo_sigmas(magnitudes, peak_snr):
-    """Per-echo complex noise SD, sigma_i = max|S_i| / PeakSNR (qsm-forward's ``add_noise``),
-    estimated from the shipped (noisy) magnitude. 0 for a noiseless dataset."""
+def echo_sigmas(magnitudes, peak_snr, per_echo=False):
+    """Complex noise SD of each echo, estimated from the shipped (noisy) magnitudes. qsm-forward
+    uses one SD for every echo, max|S_1| / PeakSNR (``generate_bids``); ``per_echo=True`` gives
+    max|S_i| / PeakSNR per echo, as datasets made before that change were simulated. 0 for a
+    noiseless dataset."""
     if not np.isfinite(peak_snr):
         return np.zeros(len(magnitudes))
-    return np.array([float(np.max(m)) / peak_snr for m in magnitudes])
+    if per_echo:
+        return np.array([float(np.max(m)) / peak_snr for m in magnitudes])
+    return np.full(len(magnitudes), float(np.max(magnitudes[0])) / peak_snr)
 
 
 def field_noise(magnitudes, tes, b0, sigmas, mask, rng):

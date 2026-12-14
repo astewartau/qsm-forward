@@ -263,7 +263,7 @@ class TestFileOutputIntegration:
                     mock_tissue_params.assert_called_once_with(
                         fake_data_dir,
                         chi_pos=None, chi_neg=None,
-                        v1=None, R2=None, angle_map=None,
+                        v1=None, R2=None, angle_map=None, maps_B0=7,
                     )
                     # Verify that generate_bids was called with the expected arguments
                     mock_generate_bids.assert_called_once()

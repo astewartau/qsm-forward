@@ -92,7 +92,7 @@ def made(tmp_path_factory):
     vp.write_text("regions:\n  GP_L: {action: offset, value: 0.06}\n  CN_L: {action: set, value: {uniform: [0.0, 0.1]}}\n")
     chi, mag, brain, regions = _head()
     kw = dict(values=challenge.load_values(str(vp)), seed=5, B0=3.0, TR=0.035, flip_angle=15.0, noise_sigma=3.0,
-              upsample=1.5, log=lambda *a: None)
+              upsample=1.5, give_labels=True, log=lambda *a: None)
     outs = []
     for run in ("a", "b"):
         outs.append(challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, task_dir=str(tmp / run / "task"),
@@ -162,6 +162,23 @@ def test_grade(made, tmp_path):
         w.writerows(perfect.items())
     assert challenge.read_submission(str(sub)) == pytest.approx(perfect)
     assert challenge.main(["grade", a["answer_dir"], str(sub)]) == 0
+    # leaving out a region does not help: its contrasts fail and coverage drops
+    partial = {k: v for k, v in perfect.items() if not k.startswith("GP")}
+    res = challenge.grade(a["answer_dir"], partial)
+    assert res["edited_contrasts_passed"] == "0/1" and res["coverage"] < 1
+    res = challenge.grade(a["answer_dir"], dict(perfect, GP_L=float("nan")))
+    assert res["edited_contrasts_passed"] == "0/1"
+    # Excel's BOM, duplicates and non-numbers
+    bom = tmp_path / "bom.csv"
+    bom.write_text("\ufeffregion,chi_ppm\nGP_L,0.1\n", encoding="utf-8")
+    assert challenge.read_submission(str(bom)) == {"GP_L": 0.1}
+    bad = tmp_path / "bad.csv"
+    bad.write_text("region,chi_ppm\nGP_L,0.1\nGP_L,0.2\n")
+    with pytest.raises(ValueError):
+        challenge.read_submission(str(bad))
+    bad.write_text("region,chi_ppm\nGP_L,high\n")
+    with pytest.raises(ValueError):
+        challenge.read_submission(str(bad))
 
 
 def test_load_shi_subject_reads_osf_layout(tmp_path):

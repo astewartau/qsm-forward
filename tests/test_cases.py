@@ -1,0 +1,175 @@
+"""Wiring tests for qsm_forward.cases (small synthetic head; fast)."""
+import json
+import os
+
+import nibabel as nib
+import numpy as np
+import pytest
+
+from qsm_forward import cases, challenge
+from test_challenge import NAMES, TES, VOX, _head
+
+
+def test_draws_are_seeded_and_signed():
+    a = cases.draw_augmentations(challenge.SHI_ATLAS, "standard", 3)
+    b = cases.draw_augmentations(challenge.SHI_ATLAS, "standard", 3)
+    c = cases.draw_augmentations(challenge.SHI_ATLAS, "standard", 4)
+    assert a["values"] == b["values"] and a["values"] != c["values"]
+    assert len(a["values"]["regions"]) == 6 and len(a["sources"]) == 4
+    assert all(0.04 <= abs(e["value"]) <= 0.10 for e in a["values"]["regions"].values())
+    signs = {np.sign(e["value"]) for s in range(10)
+             for e in cases.draw_augmentations(challenge.SHI_ATLAS, "standard", s)["values"]["regions"].values()}
+    assert signs == {-1.0, 1.0}
+    for s in range(20):        # one side per structure, never the small nuclei
+        edited = list(cases.draw_augmentations(challenge.SHI_ATLAS, "standard", s)["values"]["regions"])
+        bases = [n[:-2] for n in edited]
+        assert len(set(bases)) == len(bases) and set(bases) <= set(cases.DEFAULT_EDIT_STRUCTURES)
+    assert cases.draw_augmentations(challenge.SHI_ATLAS, "intact", 3)["values"] is None
+    with pytest.raises(ValueError):
+        cases.draw_augmentations(challenge.SHI_ATLAS, {"global_scale": 1.3}, 3)
+
+
+@pytest.fixture(scope="module")
+def case(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("case")
+    chi, mag, brain, regions = _head()
+    subject = {"chi": chi, "magnitude": mag, "mask": brain, "regions": regions, "region_names": NAMES,
+               "TEs": TES, "B0": 3.0, "B0_dir": [0.0, 0.0, 1.0], "TR": 0.035, "flip_angle": 15.0,
+               "voxel_size": list(VOX), "affine": None, "noise_sigma": 3.0, "tissue_labels": None}
+    aug = {"region_offsets": {"count": 2, "size_ppm": [0.05, 0.08]},
+           "focal_sources": {"count": 1, "radius_mm": [2.5, 2.5], "size_ppm": [0.3, 0.3], "gap_mm": 1.0},
+           }
+    kw = dict(subject=subject, source_edge_mm=4.0, source_region_gap_mm=1.5, log=lambda *a: None)
+    labelled = cases.make_case(str(tmp / "c"), 7, aug, give_labels=True, **kw)
+    plain = cases.make_case(str(tmp / "p"), None, aug, **kw)          # defaults: secret seed, no labels
+    return labelled, plain
+
+
+def test_case_layout_and_answer_key(case):
+    case, plain = case
+    key = json.load(open(os.path.join(case["answer_dir"], "answer_key.json")))
+    rows = {r["region"]: r for r in key["regions"]}
+    assert rows["focal_01"]["action"] == "focal" and abs(rows["focal_01"]["value"]) == pytest.approx(0.3)
+    assert sum(r["action"] == "offset" for r in rows.values()) == 1      # GP is the only bilateral structure
+    used = open(os.path.join(case["answer_dir"], "values_used.yaml")).read()
+    assert "focal_01" in used and "r2star_per_ppm" in used
+    assert os.path.exists(os.path.join(case["answer_dir"], "grading_spec.json"))
+    # the task's label table names the focal region, nothing about its sign or size
+    tsv = os.path.join(case["task_dir"], "derivatives", "regions", "sub-01", "anat", "sub-01_desc-regions_dseg.tsv")
+    text = open(tsv).read()
+    assert "focal_01" in text and "0.3" not in text
+    for root, _, fs in os.walk(case["task_dir"]):
+        for f in fs:
+            if f.endswith(".json"):
+                t = open(os.path.join(root, f)).read().lower()
+                assert "r2star" not in t and "focal" not in t
+    # by default the task is only what a scanner gives: no label map; the seed is a long secret one
+    assert not os.path.exists(os.path.join(plain["task_dir"], "derivatives"))
+    assert plain["seed"] > 2 ** 64
+    assert str(plain["seed"]) in open(os.path.join(plain["answer_dir"], "generation.json")).read()
+
+
+def _truth_strings(answer_dir, seed):
+    """Every way the hidden truth could be written: edit and focal values at the precisions a log
+    would use, the edited region names, the focal source names and the seed."""
+    import yaml
+    used = yaml.safe_load(open(os.path.join(answer_dir, "values_used.yaml")))
+    vals = [e["value"] for e in used["regions"].values()]
+    vals += [f["delta_ppm"] for f in (used.get("focal") or {}).values()]
+    out = {str(seed)}
+    for v in vals:
+        for fmt in ("{:+.4f}", "{:.4f}", "{:+.5f}", "{:.5f}"):
+            out.add(fmt.format(v))
+            out.add(fmt.format(abs(v)))
+    out |= set(used["regions"]) | set(used.get("focal") or {})
+    if used.get("r2star_per_ppm") is not None:
+        out.add(f"{used['r2star_per_ppm']:.1f}")
+    return out
+
+
+def test_case_output_does_not_reveal_the_truth(tmp_path, capfd):
+    """Neither the run's output nor the task folder may show the edits, the focal signs or the seed."""
+    chi, mag, brain, regions = _head()
+    subject = {"chi": chi, "magnitude": mag, "mask": brain, "regions": regions, "region_names": NAMES,
+               "TEs": TES, "B0": 3.0, "B0_dir": [0.0, 0.0, 1.0], "TR": 0.035, "flip_angle": 15.0,
+               "voxel_size": list(VOX), "affine": None, "noise_sigma": 3.0, "tissue_labels": None}
+    aug = {"region_offsets": {"count": 2, "size_ppm": [0.05, 0.08]},
+           "focal_sources": {"count": 1, "radius_mm": [2.5, 2.5], "size_ppm": [0.3, 0.3], "gap_mm": 1.0}}
+    capfd.readouterr()
+    c = cases.make_case(str(tmp_path / "c"), None, aug, subject=subject, source_edge_mm=4.0,
+                        source_region_gap_mm=1.5)          # default log: print
+    printed = "".join(capfd.readouterr())
+    assert c["task_dir"] in printed and c["answer_dir"] in printed
+    secrets_ = _truth_strings(c["answer_dir"], c["seed"])
+    assert secrets_ and not [t for t in secrets_ if t in printed]
+    for root, _, fs in os.walk(c["task_dir"]):
+        for f in fs:
+            assert not [t for t in secrets_ if t in f]
+            if f.endswith((".json", ".tsv", ".txt")):
+                text = open(os.path.join(root, f)).read()
+                assert not [t for t in secrets_ if t in text], f
+            else:          # NIfTI headers and extensions: no seed or plan text
+                img = nib.load(os.path.join(root, f))
+                hdr = bytes(img.header["descrip"]) + b"".join(e.get_content() for e in img.header.extensions)
+                assert not [t for t in secrets_ if t.encode() in hdr], f
+
+
+def test_grade_case_truth_passes_and_cheats_fail(case, tmp_path):
+    ans = case[1]["answer_dir"]        # grading from the map needs no labels in the task
+    img = nib.load(os.path.join(ans, "chi.nii.gz"))
+    truth = np.asarray(img.dataobj, np.float32)
+    mask = np.asarray(nib.load(os.path.join(ans, "mask.nii.gz")).dataobj) > 0
+
+    def save(a, name):
+        p = str(tmp_path / name)
+        nib.save(nib.Nifti1Image(np.where(mask, a, 0).astype(np.float32), img.affine), p)
+        return p
+
+    good = cases.grade_case(ans, chi_map=save(truth + 0.02, "offset.nii.gz"))   # a constant offset is fine
+    assert good["passed"] and good["slope"] == pytest.approx(1.0, abs=0.02)
+    small = cases.grade_case(ans, chi_map=save(truth * 0.001, "ms.nii.gz"))     # TE in ms
+    assert not small["slope_pass"] and not small["passed"]
+    flipped = cases.grade_case(ans, chi_map=save(-truth, "neg.nii.gz"))
+    assert not flipped["passed"] and not all(f["pass"] for f in flipped["focal"])
+    # region means only (no focal checks) also grade
+    sub = {k: v for k, v in good["measured_means_ppm"].items()}
+    assert cases.grade_case(ans, submission=sub)["passed"]
+    # the CLI path
+    assert challenge.main(["grade", ans, "--chi-map", save(truth, "t.nii.gz")]) == 0
+
+
+def test_r2star_follows_chi_edits(tmp_path):
+    """Edited regions get ΔR2* = slope x Δχ (slope fitted on the subject), so their magnitude decay
+    changes with their χ; without the coupling the magnitude of an edited region is unchanged."""
+    chi, mag, brain, regions = _head()
+    vp = tmp_path / "v.yaml"
+    vp.write_text("regions:\n  GP_L: {action: offset, value: 0.1}\n")
+    kw = dict(values=challenge.load_values(str(vp)), seed=3, noise_sigma=0.0, upsample=1.0, log=lambda *a: None)
+    outs = {}
+    for c in (True, False):
+        d = tmp_path / str(c)
+        outs[c] = challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, task_dir=str(d / "task"),
+                                           answer_dir=str(d / "answers"), r2star_coupling=c, **kw)
+    cp = outs[True]["generation"]["r2star_coupling"]
+    assert cp["n_regions"] >= 3 and np.isfinite(cp["slope_per_ppm"])
+    assert outs[False]["generation"]["r2star_coupling"] is None
+
+    def last_echo(o):
+        p = os.path.join(o["task_dir"], "sub-01", "anat", f"sub-01_echo-{len(TES)}_part-mag_MEGRE.nii.gz")
+        return np.asarray(nib.load(p).dataobj, np.float32)
+    lab = np.asarray(nib.load(os.path.join(outs[True]["answer_dir"], "regions.nii.gz")).dataobj)
+    gp_l = lab == 1
+    ratio = last_echo(outs[True])[gp_l].mean() / last_echo(outs[False])[gp_l].mean()
+    expected = np.exp(-cp["slope_applied_per_ppm"] * 0.1 * TES[-1])
+    assert ratio == pytest.approx(expected, rel=0.02)
+    far = brain & (lab == 0)
+    assert np.allclose(last_echo(outs[True])[far], last_echo(outs[False])[far], rtol=1e-4, atol=1e-3)
+
+
+def test_fit_r2star_chi_slope_recovers_a_known_slope():
+    rng = np.random.default_rng(0)
+    regions = np.repeat(np.arange(1, 9), 100).reshape(8, 10, 10)
+    chi = (regions * 0.02 + rng.normal(0, 0.005, regions.shape)).astype(np.float32)
+    r2s = 20 + 120 * chi + rng.normal(0, 1, regions.shape)
+    fit = challenge.fit_r2star_chi_slope(r2s, chi, regions, np.ones(regions.shape, bool))
+    assert fit["slope_per_ppm"] == pytest.approx(120, rel=0.05) and fit["pearson_r"] > 0.99

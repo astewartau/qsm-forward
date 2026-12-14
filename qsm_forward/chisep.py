@@ -577,7 +577,7 @@ def generate_chisep_bids(data_dir: str, bids_dir: str, config: ChisepConfig, map
             **r2_kw,
         )
         rp = ReconParams(subject=subject, B0=config.b0, TEs=tes, TR=config.tr, flip_angle=config.flip_angle,
-                         voxel_size=voxel, peak_snr=config.peak_snr,
+                         voxel_size=voxel, peak_snr=np.inf if config.noiseless else config.peak_snr,
                          random_seed=None if config.noiseless else config.seed,
                          se_TR=config.se_tr, se_TEs=se_tes)
         generate_bids(

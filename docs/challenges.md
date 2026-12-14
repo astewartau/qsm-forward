@@ -36,8 +36,12 @@ Each subject needs:
 Only orientation 1 (`1.mat`) is needed. It is the only orientation that matches the COSMOS map
 without registration.
 
-No licence is set on the OSF projects, and the article is CC BY-NC-ND 4.0. Before you share
-generated tasks outside your group, check with the data's authors.
+The data are public on OSF and may be reused; cite Shi Y, Feng R, Li Z, Zhuang J, Zhang Y, Wei H.
+Towards in vivo ground truth susceptibility for single-orientation deep learning QSM: A
+multi-orientation gradient-echo MRI dataset. *NeuroImage* 261:119522, 2022
+(doi:10.1016/j.neuroimage.2022.119522). The OSF projects carry no licence field; the article is
+published under CC BY-NC-ND 4.0, so use the data and tasks made from them for non-commercial,
+academic work.
 
 ## 3. Make a task
 
@@ -45,17 +49,17 @@ generated tasks outside your group, check with the data's authors.
 qsm-forward-challenge make \
     --shi-raw shi/raw/subject1/1.mat \
     --shi-processed shi/processed/train_data/Subject1 \
-    --values my-values.yaml --seed 7 --out tasks/s1-seed7
+    --values my-values.yaml --out tasks/s1
 ```
 
 This writes:
 
 ```
-tasks/s1-seed7/
+tasks/s1/
   task/        give this to the solver
     dataset_description.json
     sub-01/anat/sub-01_echo-{1..6}_part-{mag,phase}_MEGRE.nii.gz (+ .json sidecars)
-    derivatives/regions/sub-01/anat/sub-01_desc-regions_dseg.nii.gz (+ .tsv of names)
+    derivatives/regions/...   only with --with-labels: the region label map (+ .tsv of names)
   answers/     keep this
     answer_key.csv, answer_key.json   true region means and left-right differences
     chi.nii.gz, mask.nii.gz, regions.nii.gz, regions.tsv, local_field.nii.gz
@@ -64,8 +68,10 @@ tasks/s1-seed7/
 ```
 
 A run takes about 5 minutes and uses about 3.5 GB of memory (measured on one Shi subject with 2 CPU
-threads). Running the same command twice gives byte-identical task files and answers. The same inputs, values file
-and `--seed` always give the same task and answers.
+threads). The same inputs, values file and `--seed` always give byte-identical task files and answers.
+Without `--seed`, a random 128-bit seed is drawn and written to `answers/generation.json` only.
+**Keep seeds secret:** a short seed (such as 7) can be found by matching the noise in the air of the
+task images against the generator, and the edits follow from it.
 
 By default, the simulation matches the source scan and the qsm-qc phantoms: 3 T, B0 along the
 z axis, the six Shi echo times (7.7-38.2 ms) and 1 mm voxels. It simulates on a 0.67 mm grid and
@@ -73,8 +79,16 @@ reduces to 1 mm in k-space, so the data are not simulated on the truth's own gri
 calibrated on that subject's real data. To change these settings, use `--TEs` (s), `--B0` (T),
 `--voxel-size` (mm), `--noise-sigma` (0 for no noise) or `--upsample`.
 
-The region labels are in the task folder, so every solver measures the same regions and grading
-tests only the QSM. To make the solver find the regions itself, add `--no-labels`.
+By default the task folder holds only what a scanner gives: magnitude, phase and sidecars. Add
+`--with-labels` to include the region label map, so every solver measures the same regions and the
+grade tests only the QSM. Grading a χ map (`grade --chi-map`) works either way.
+
+Edited regions also get the R2* change their χ change implies, since iron raises both: ΔR2* = slope ×
+Δχ, with the slope fitted on the source subject across the atlas regions' means (Theil-Sen; 88-127
+s⁻¹/ppm on the 8 Shi subjects at 3 T, r 0.88-0.96) and scaled linearly to the simulated field
+strength. The slope and fit are written to the answers. This is an approximation: the real relation
+differs between nuclei (myelin, calcium), with field strength and with orientation.
+`--no-r2star-coupling` keeps the source R2*.
 
 ## 4. Edit the region values
 
@@ -134,14 +148,17 @@ Give the solver the task folder and a prompt such as:
 
 > This folder is a BIDS dataset of a multi-echo gradient-echo scan of one head
 > (`sub-01/anat`, magnitude and phase per echo, echo times in the JSON sidecars). Compute a
-> quantitative susceptibility map. Report the mean susceptibility in ppm of every region in
-> `derivatives/regions/sub-01/anat/sub-01_desc-regions_dseg.nii.gz` (names in the `.tsv`) as a CSV
-> with columns `region,chi_ppm`.
+> quantitative susceptibility map in ppm on the input grid and save it as `chi.nii.gz`.
+
+Grade the map with `grade --chi-map` (section "Hidden-truth cases"). With `--with-labels` you can
+also ask for the mean susceptibility of every region in
+`derivatives/regions/sub-01/anat/sub-01_desc-regions_dseg.nii.gz` (names in the `.tsv`) as a CSV
+with columns `region,chi_ppm`, graded as below.
 
 ## 6. Grade
 
 ```bash
-qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv
+qsm-forward-challenge grade tasks/s1/answers submission.csv
 ```
 
 `submission.csv` has the columns `region,chi_ppm` (one row per region, with names as in the
@@ -150,7 +167,8 @@ qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv
 - **Left-right differences** (`GP_L − GP_R`, …): each passes if its error is within
   `--tolerance` (default 0.01 ppm) plus `--relative-tolerance` (default 0.35) times the true
   difference. The relative part allows for the 10-35 % contrast loss of typical QSM pipelines. The edited ones are the ones that matter. A solver that assumes symmetry or copies
-  literature values gets them wrong. `edited contrasts passed: 1/1` is the headline.
+  literature values gets them wrong. `edited contrasts passed: 1/1` is the headline. A contrast
+  with a missing or non-numeric side fails, and `coverage` reports the fraction of regions given.
 - **Region means after removing the overall offset**: the mean over the graded regions is
   subtracted from both the submission and the truth, then MAE, RMSE and Pearson r are reported.
   This rewards getting the differences between nuclei right, not the choice of reference.
@@ -173,6 +191,41 @@ For robust results:
 | QSMxT defaults, BET mask (iLSQR), region means of its χ map | 3/3 | 14/15 (subthalamic nucleus, 118 voxels, off by 0.013 ppm) | 0.013 ppm | 0.98 |
 | The default file's `reference_ppm` values (a literature-style guess) | 0/3 | 12/15 | | |
 
+## Hidden-truth cases (random edits, map grading)
+
+`qsm-forward-challenge case` makes a task whose edits are all drawn from a seed, for benchmarks with many cases:
+
+```bash
+qsm-forward-challenge download-shi 1 --out shi        # about 330 MB from OSF
+qsm-forward-challenge case --shi-raw shi/raw/subject1/1.mat --shi-processed shi/processed/Subject1 --out cases/c001
+qsm-forward-challenge grade cases/c001/answers --chi-map solver_chi.nii.gz
+```
+
+The `standard` preset shifts one side of 6 of the 11 larger nuclei by 0.04-0.10 ppm, up or down, and adds 4
+small ellipsoids (radius 2.5-4 mm, 0.15-0.40 ppm above or below the tissue around them) in deep white matter, at
+least 15 mm from the brain edge and 6 mm from the nuclei. Both signs of spot get the same R2* increase (iron and
+calcium both raise R2*), so the magnitude shows where a spot is but not its sign; the edited nuclei get the
+fitted R2* coupling above. Other presets: `regions`, `intact` (no edits; with the same seed, the unedited twin
+with the same noise). The task has no label map unless `--with-labels` is given. From Python:
+`qsm_forward.cases.make_case(out, seed=None, augmentations=..., shi_raw=..., shi_processed=...)`.
+
+**Keep the seed secret.** A short seed can be recovered by matching the noise in the air of the task images,
+and the edits follow from it. Without `--seed`, a random 128-bit seed is used and written to the answers only.
+`case` and `make` print only progress and the two output folders; the edits, focal sources and seed are
+in the answer folder (`values_used.yaml`, `generation.json`), so a saved run log is safe to share with a solver.
+
+`grade --chi-map` measures the regions in the solver's χ map with the answer labels and checks, without
+depending on the χ reference: each edited left-right difference (within 0.015 ppm + 40 % of the true
+difference), each spot's contrast against the tissue 1-3 mm around it (right sign, 0.6-1.4 times the true
+value) and the slope of the demeaned region means against the truth (0.6-1.25, which catches maps on the
+wrong scale). A missing region fails. QSMxT 12.0.0 with iLSQR, RTS, TV, MEDI or NeXtQSM (defaults
+otherwise; 21 runs on 5 cases from Shi subjects 1, 3 and 6) passed every check: edited left-right errors up to
+0.044 ppm, focal ratios 0.70-1.08, slopes 0.74-0.96. The slope band also agrees with QSM-CI's deep grey matter
+linearity on its own simulated head (47 of 50 dipole inversions within |1 − slope| ≤ 0.4). The public COSMOS
+map, the reference values and maps on the wrong scale or sign passed at most 3 of 9-11 checks. MEDI in
+QSMxT needs evenly spaced echoes, which the Shi protocol does not have: use `--TEs` with even spacing to
+make cases MEDI can run on.
+
 ## What could still let a solver cheat
 
 | Risk | What the generator does | What is left |
@@ -180,9 +233,11 @@ For robust results:
 | Sidecars or file names reveal the simulation or the edits | Sidecars keep only `EchoTime`, `MagneticFieldStrength`, `EchoNumber`, `RepetitionTime`, `FlipAngle` and `ImageType`. Files have neutral BIDS names (`sub-01`). The dataset name is "QSM task". Nothing names qsm-forward, the source subject or the values. | NIfTI headers are plain (1 mm, centred affine) |
 | Literature values, or assuming left = right | Grading uses differences, edited contrasts are deliberately asymmetric, and random draws per seed make the values unknowable in advance | A solver that guesses symmetry still passes the unedited contrasts, so grade the edited ones |
 | A fixed edit pattern learnt across tasks | `{uniform: …}` values change with the seed | Vary the regions edited across tasks |
-| The source data are public: a solver could recognise the Shi subject, download its COSMOS map and read off the unedited values | Edited regions differ from the public map by a seed-dependent amount, so the public map gives the wrong answer for exactly the graded contrasts | To find the change, the solver would have to compare the task's phase with the public raw phase and invert the difference, which is a QSM reconstruction anyway. Run solvers without internet access if this matters |
-| Magnitude or R2* gives away iron (χ) changes | Edits change χ only. The magnitude is the subject's own, so it carries no trace of the edits | A solver that estimates χ from R2* gets the edited regions wrong, which is the intended outcome |
-| The region label file reveals the edited regions | It lists every region, edited or not | — |
+| The run log | `case` and `make` print progress and the output folders only, never the edits, signs or seed | |
+| The seed | The default seed is a random 128 bits, written to the answers only | A short seed you choose can be found from the noise in the task images; keep it secret |
+| The source data are public: a solver could recognise the Shi subject (the task magnitude matches the public raw magnitude closely), download its COSMOS map and read off the unedited values | Edited regions differ from the public map by a seed-dependent amount, so the public map fails the graded checks | A solver with internet access, this simulator and the public data could simulate the unedited head and fit the ~30 region offsets to the phase difference, a small linear fit that needs no QSM. **Run solvers without internet access**, and keep the answers out of their reach |
+| Magnitude or R2* gives away χ changes | Edited nuclei get the R2* change their χ change implies, with a slope fitted on the subject | The fitted slope is one number for all nuclei, so an expert comparing R2* and χ nucleus by nucleus could notice small inconsistencies |
+| The region label file reveals the edited regions | Not in the task by default; with `--with-labels` it lists every region, edited or not | — |
 
 ## Limits of the simulation
 

@@ -213,6 +213,7 @@ def main():
         tissue_params = qsm_forward.TissueParams(
             args.data, chi_pos=args.chi_pos, chi_neg=args.chi_neg,
             v1=args.v1, R2=args.r2, angle_map=args.angle_map,
+            maps_B0=7,     # the head phantom's R1 and R2* maps are 7 T; 3 T runs scale them
         )
     elif args.mode == 'simple':
         tissue_params = qsm_forward.TissueParams(
