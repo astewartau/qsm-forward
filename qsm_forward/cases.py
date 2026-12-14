@@ -138,8 +138,65 @@ def draw_augmentations(region_names: dict, augmentations, seed: int) -> dict:
 
 _SUBJECT_CACHE = {}
 
+SHI_OSF_RAW = "y6rc3"
+SHI_OSF_PROCESSED = "yfms7"
+SHI_PROCESSED_FILES = ("cosmos1.nii.gz", "mask1.nii.gz", "atlas_modified_1.nii.gz")
 
-def make_case(out: str, seed: int, augmentations: Union[str, dict, None] = "standard",
+
+def _osf_find(node: str, path: str) -> dict:
+    import urllib.request
+
+    def listing(u):
+        while u:
+            d = json.load(urllib.request.urlopen(u, timeout=60))
+            yield from d["data"]
+            u = d["links"].get("next")
+
+    u = f"https://api.osf.io/v2/nodes/{node}/files/osfstorage/"
+    parts = path.strip("/").split("/")
+    for i, part in enumerate(parts):
+        hit = next((x for x in listing(u) if x["attributes"]["name"] == part), None)
+        if hit is None:
+            raise FileNotFoundError(f"osf.io/{node}: {path} not found")
+        if i == len(parts) - 1:
+            return hit
+        u = hit["relationships"]["files"]["links"]["related"]["href"]
+
+
+def download_shi(subject: int, dest: str, log=print) -> dict:
+    """Download what one Shi et al. 2022 subject needs (about 330 MB) from OSF into ``dest``:
+    ``raw/subjectN/1.mat`` (OSF y6rc3) and ``processed/SubjectN/{cosmos1, mask1,
+    atlas_modified_1}.nii.gz`` (OSF yfms7). Files already present are kept. Returns the
+    ``shi_raw`` and ``shi_processed`` paths for :func:`make_case`."""
+    import urllib.request
+
+    subject = int(subject)
+    split = "train_data" if subject <= 5 else "test_data"
+    raw = os.path.join(dest, "raw", f"subject{subject}", "1.mat")
+    proc = os.path.join(dest, "processed", f"Subject{subject}")
+    jobs = [(SHI_OSF_RAW, f"subject{subject}/1.mat", raw)]
+    jobs += [(SHI_OSF_PROCESSED, f"{split}/Subject{subject}/{f}", os.path.join(proc, f)) for f in SHI_PROCESSED_FILES]
+    for node, path, out in jobs:
+        if os.path.exists(out):
+            continue
+        hit = _osf_find(node, path)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        log(f"downloading osf.io/{node}/{path} ({hit['attributes']['size'] / 1e6:.0f} MB)")
+        tmp = out + ".part"
+        urllib.request.urlretrieve(hit["links"]["download"], tmp)
+        os.replace(tmp, out)
+    return {"shi_raw": raw, "shi_processed": proc}
+
+
+def new_seed() -> int:
+    """A random 128-bit seed. Use it (or ``seed=None``) for cases handed to solvers: a short seed
+    such as 7 can be found by matching the noise in the air of the task images, and with it the
+    edits."""
+    import secrets
+    return secrets.randbits(128)
+
+
+def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, dict, None] = "standard",
               shi_raw: Optional[str] = None, shi_processed: Optional[str] = None,
               subject: Optional[dict] = None, give_labels: bool = True, cache_subject: bool = False,
               **challenge_kwargs) -> dict:
@@ -152,8 +209,11 @@ def make_case(out: str, seed: int, augmentations: Union[str, dict, None] = "stan
 
     The same source, augmentations and seed give the same case. A case made with
     ``augmentations="intact"`` and the same seed has the same noise draw: it is the unedited twin.
-    Returns the paths and the drawn plan.
+    ``seed=None`` draws a secret 128-bit seed (:func:`new_seed`); it is written to the answers only.
+    Returns the paths, the seed and the drawn plan.
     """
+    if seed is None:
+        seed = new_seed()
     if subject is None:
         if not (shi_raw and shi_processed):
             raise ValueError("give shi_raw and shi_processed, or subject")
@@ -177,7 +237,8 @@ def make_case(out: str, seed: int, augmentations: Union[str, dict, None] = "stan
             "global_scale": plan["global_scale"], "tolerances": DEFAULT_TOLERANCES}
     with open(os.path.join(answer_dir, "grading_spec.json"), "w") as fh:
         json.dump(spec, fh, indent=1)
-    return {"task_dir": task_dir, "answer_dir": answer_dir, "plan": plan, "answer_key": res["answer_key"]}
+    return {"task_dir": task_dir, "answer_dir": answer_dir, "seed": int(seed), "plan": plan,
+            "answer_key": res["answer_key"]}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -253,7 +314,7 @@ def grade_case(answer_dir: str, chi_map: Optional[str] = None, submission: Optio
     edited = {r["region"] for r in rows if r["action"] not in ("keep",)}
     res = {"tolerances": tol}
 
-    measured = dict(submission or {})
+    measured = {k: v for k, v in (submission or {}).items() if v is not None and np.isfinite(v)}
     if chi_map is not None:
         img = nib.load(chi_map)
         chi = np.asarray(img.dataobj, np.float32)
@@ -307,18 +368,22 @@ def grade_case(answer_dir: str, chi_map: Optional[str] = None, submission: Optio
     for c in key["contrasts_left_minus_right"]:
         base = c["contrast"].split("_L-")[0]
         l, r = f"{base}_L", f"{base}_R"
-        if l in measured and r in measured:
+        ed = l in edited or r in edited
+        if l in measured and r in measured and np.isfinite(measured[l] - measured[r]):
             got = measured[l] - measured[r]
             err = got - c["true_ppm"]
-            ed = l in edited or r in edited
             cons.append({"contrast": c["contrast"], "true_ppm": c["true_ppm"], "measured_ppm": round(got, 5),
                          "error_ppm": round(err, 5), "edited": ed,
                          "pass": bool(abs(err) <= tol["contrast_abs_ppm"] + tol["contrast_rel"] * abs(c["true_ppm"]))})
+        else:      # a missing side counts as a fail, so leaving out a hard region does not help
+            cons.append({"contrast": c["contrast"], "true_ppm": c["true_ppm"], "measured_ppm": None,
+                         "error_ppm": None, "edited": ed, "pass": False})
     res["contrasts"] = cons
 
     checks = [c["pass"] for c in cons if c["edited"]] + [f["pass"] for f in res.get("focal", [])]
-    if "slope_pass" in res:
-        checks.append(res["slope_pass"])
+    if chi_map is None and focal_rows:     # region means only: a focal region counts by its presence
+        checks += [name in measured for name in focal_rows.values()]
+    checks.append(bool(res.get("slope_pass", False)))
     res["checks_passed"] = f"{sum(checks)}/{len(checks)}"
     res["score"] = round(sum(checks) / len(checks), 4) if checks else None
     res["passed"] = bool(checks) and all(checks)
@@ -334,8 +399,8 @@ def format_grade(res: dict) -> str:
                    f"r {res['pearson_r']:.3f}")
     for c in res["contrasts"]:
         if c["edited"]:
-            out.append(f"  {c['contrast']:<14} true {c['true_ppm']:+.4f}  measured {c['measured_ppm']:+.4f}  "
-                       f"{'PASS' if c['pass'] else 'FAIL'}")
+            m = "missing" if c["measured_ppm"] is None else f"{c['measured_ppm']:+.4f}"
+            out.append(f"  {c['contrast']:<14} true {c['true_ppm']:+.4f}  measured {m}  {'PASS' if c['pass'] else 'FAIL'}")
     for f in res.get("focal", []):
         m = "none" if f["measured_contrast_ppm"] is None else f"{f['measured_contrast_ppm']:+.4f}"
         out.append(f"  {f['region']:<14} true {f['true_contrast_ppm']:+.4f}  measured {m}  ratio {f['ratio']}  "

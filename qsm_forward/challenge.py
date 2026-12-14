@@ -393,7 +393,8 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     ss = np.random.SeedSequence(int(seed))
     # spawn(3)[:2] equals spawn(2): tasks without sources keep their values and noise draws
     rng_values, rng_noise, rng_sources = [np.random.default_rng(s) for s in ss.spawn(3)]
-    noise_seed = int(rng_noise.integers(2 ** 31 - 1))
+    # 63 bits: a short noise seed could be found by matching the noise in the air of the task images
+    noise_seed = int(rng_noise.integers(2 ** 63 - 1, dtype=np.int64))
     region_names = dict(region_names)
     if noise_sigma is None:
         noise_sigma = estimate_noise_sigma(mag, TEs, ndi.binary_erosion(mask, iterations=3))
@@ -432,7 +433,7 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
         allowed = ph.mask & (dist_edge >= source_edge_mm) & ~near_reg
         specs = [dataclasses.replace(sp, region=allowed) if sp.region is None else sp for sp in sources]
         n_before = len(ph.sources)
-        ph = phantoms.insert_sources(ph, specs, seed=int(rng_sources.integers(2 ** 31 - 1)))
+        ph = phantoms.insert_sources(ph, specs, seed=int(rng_sources.integers(2 ** 63 - 1, dtype=np.int64)))
         base = 100 * (max(region_names) // 100 + 1)
         for i, rec in enumerate(ph.sources[n_before:], 1):
             lab = base + i
@@ -710,7 +711,9 @@ def _parser():
     c = sub.add_parser("case", help="build a hidden-truth case with random, seeded edits (qsm_forward.cases)")
     c.add_argument("--shi-raw", required=True, help="raw orientation-1 file of one subject (OSF y6rc3: subjectN/1.mat)")
     c.add_argument("--shi-processed", required=True, help="the same subject's processed folder (OSF yfms7)")
-    c.add_argument("--seed", type=int, required=True, help="seeds every random choice: regions, values, sources, noise")
+    c.add_argument("--seed", type=int, default=None, help="seeds every random choice: regions, values, sources, noise. "
+                   "Default: a random 128-bit seed, recorded only in the answers. A short seed can be found from the "
+                   "noise in the task images, so keep any seed you give secret")
     c.add_argument("--out", required=True, help="output folder: <out>/task and <out>/answers")
     c.add_argument("--augmentations", default="standard",
                    help="preset (standard, standard+scale, regions, intact) or a YAML/JSON file with region_offsets, "
@@ -719,6 +722,10 @@ def _parser():
     c.add_argument("--TEs", type=float, nargs="+", default=None, help="simulated echo times (s); default the source's")
     c.add_argument("--B0", type=float, default=None, help="simulated field strength (T); default the source's")
     c.add_argument("--workers", type=int, default=2, help="FFT threads")
+
+    dl = sub.add_parser("download-shi", help="download one Shi et al. 2022 subject from OSF (about 330 MB)")
+    dl.add_argument("subject", type=int, choices=range(1, 9), help="subject number, 1-8")
+    dl.add_argument("--out", default="shi", help="folder (default ./shi)")
 
     v = sub.add_parser("values", help="write a values file to edit")
     v.add_argument("--example", default="shi-default", choices=["shi-default", "shi-example-asymmetry"])
@@ -750,6 +757,11 @@ def main(argv=None):
         else:
             with open(a.output, "w") as fh:
                 fh.write(text)
+        return 0
+    if a.cmd == "download-shi":
+        from . import cases
+        p = cases.download_shi(a.subject, a.out)
+        print(f"--shi-raw {p['shi_raw']} --shi-processed {p['shi_processed']}")
         return 0
     if a.cmd == "case":
         from . import cases
