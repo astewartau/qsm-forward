@@ -59,19 +59,21 @@ def test_touching_pairs_and_non_touching_edits():
            "focal_sources": None}
     for s in range(30):
         plan = cases.draw_augmentations(names, aug, s, regions=reg)
-        bases = sorted(n[:-2] for n in plan["values"]["regions"])
-        # B touches A and C, so the edits are {A, C, D} or {B, D}
-        assert bases in (["A", "C", "D"], ["B", "D"]), bases
+        edited = sorted(plan["values"]["regions"])
+        # all four fit (A and C on one side, B on the other), and no two edited regions touch
+        assert len(edited) == 4
+        assert not [p for p in pairs if names[p[0]][0] in edited and names[p[1]][0] in edited]
     # without a label map every structure can be drawn
     assert len(cases.draw_augmentations(names, aug, 1)["values"]["regions"]) == 4
 
 
 def test_focal_sources_make_up_the_hidden_features():
     reg, names = _blocks()
-    aug = {"region_offsets": {"count": 6, "size_ppm": [0.05, 0.1], "structures": ["A", "B", "C", "D"]},
+    # A and B touch on both sides: at most 2 edits (A on one side, B on the other)
+    aug = {"region_offsets": {"count": 6, "size_ppm": [0.05, 0.1], "structures": ["A", "B"]},
            "focal_sources": {"count": 2, "radius_mm": [2.5, 3.0], "size_ppm": [0.2, 0.3]}, "min_features": 12}
     plan = cases.draw_augmentations(names, aug, 5, regions=reg)
-    assert len(plan["values"]["regions"]) + len(plan["sources"]) == 12
+    assert len(plan["values"]["regions"]) == 2 and len(plan["sources"]) == 10
 
 
 @pytest.fixture(scope="module")

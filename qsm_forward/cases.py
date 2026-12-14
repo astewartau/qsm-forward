@@ -69,9 +69,11 @@ EDIT_SIZE_PPM = [0.05, 0.10]
 # gets 90 % of the directions right passes (p < 0.05) 89 % of the time. When fewer region edits fit
 # (they must not touch, see draw_augmentations), extra focal sources make up the number.
 MIN_FEATURES = 12
+# random draws of the edited structures per case; the first with the most edits is kept
+DRAW_TRIES = 200
 
 PRESETS = {
-    # the default: 6 region shifts (one side of 6 structures whose regions do not touch), 6 focal sources
+    # the default: 6 region shifts (one side each of 6 structures; no two edited regions touch), 6 focal sources
     "standard": {
         "region_offsets": {"count": 6, "size_ppm": list(EDIT_SIZE_PPM)},
         "focal_sources": {"count": 6, "radius_mm": [2.5, 4.0], "size_ppm": [0.15, 0.40]},
@@ -149,11 +151,11 @@ def draw_augmentations(region_names: dict, augmentations, seed: int, regions: Op
     :func:`qsm_forward.challenge.make_challenge` and the focal source specs. Uses its own random
     stream (not the challenge's), so the same seed gives the same draws.
 
-    Region edits shift one side of a bilateral structure. With the label map ``regions``, the
-    structures are picked so that their regions (both sides of each edited structure) do not touch
-    those of another edited structure: an edit next to another one is reconstructed with part of its
-    neighbour's change, which hides its own. Fewer than ``count`` edits are drawn when no more fit;
-    with ``min_features``, extra focal sources then keep the number of hidden features."""
+    Region edits shift one side of a bilateral structure. With the label map ``regions``, no two
+    edited regions touch (:func:`touching_pairs`): an edit next to another one is reconstructed with
+    part of its neighbour's change, which hides its own. Of :data:`DRAW_TRIES` random draws the first
+    with the most edits (at most ``count``) is used; with ``min_features``, extra focal sources keep
+    the number of hidden features when fewer edits fit."""
     aug = _resolve_preset(augmentations)
     unknown = set(aug) - {"region_offsets", "focal_sources", "min_features"}
     if unknown:
@@ -171,22 +173,29 @@ def draw_augmentations(region_names: dict, augmentations, seed: int, regions: Op
         if pool is None:        # another label map: any bilateral structure, or any region
             pool = sorted({n[:-2] for n in names if n.endswith(("_L", "_R")) and both(n[:-2])}) or names
         pool = sorted(pool)
-        # every (structure, side) in random order; take one if no region of an accepted structure
-        # touches a region of it
+        # every (structure, side); a draw takes them in random order and keeps one if its region does
+        # not touch an edited region already kept. The first of DRAW_TRIES draws with the most edits
+        # is used, so the edits are as many as fit without hand-picking them.
         cands = [(b, s) for b in pool for s in (("L", "R") if both(b) else ("",))]
-        cands = [cands[i] for i in rng.permutation(len(cands))]
-        labs = lambda b: [label[f"{b}_L"], label[f"{b}_R"]] if both(b) else [label[b]]
+        lab_of = lambda b, s: label[f"{b}_{s}" if s else b]
         touch = set()
         if regions is not None:
-            touch = touching_pairs(regions, [x for b in pool for x in labs(b)])
-        near = lambda b1, b2: any((min(x, y), max(x, y)) in touch for x in labs(b1) for y in labs(b2))
+            touch = touching_pairs(regions, [lab_of(b, s) for b, s in cands])
+        near = lambda x, y: (min(x, y), max(x, y)) in touch
         chosen = []
-        for b, side in cands:
+        for _ in range(DRAW_TRIES if touch else 1):
+            pick = []
+            for i in rng.permutation(len(cands)):
+                b, side = cands[i]
+                if len(pick) >= int(ro["count"]):
+                    break
+                if any(b == c or near(lab_of(b, side), lab_of(c, cs)) for c, cs in pick):
+                    continue
+                pick.append((b, side))
+            if len(pick) > len(chosen):
+                chosen = pick
             if len(chosen) >= int(ro["count"]):
                 break
-            if any(b == c or near(b, c) for c, _ in chosen):
-                continue
-            chosen.append((b, side))
         lo, hi = ro["size_ppm"]
         regions_out = {}
         for b, side in sorted(chosen):
@@ -555,7 +564,7 @@ def grade_case(answer_dir: str, chi_map: Optional[str] = None, submission: Optio
         res["slope"] = round(slope, 4)
         res["slope_pass"] = bool(tol["slope"][0] <= slope <= tol["slope"][1])
         res["offset_free_mae_ppm"] = round(float(np.abs(sc - tc).mean()), 5)
-        res["pearson_r"] = round(float(np.corrcoef(t, s)[0, 1]), 4)
+        res["pearson_r"] = round(float(np.corrcoef(t, s)[0, 1]), 4) if np.std(s) > 0 else None
     cons = []
     for c in key["contrasts_left_minus_right"]:
         base = c["contrast"].split("_L-")[0]
@@ -590,7 +599,7 @@ def format_grade(res: dict) -> str:
     if "slope" in res:
         out.append(f"regions: {res['n_regions']} measured; slope {res['slope']:.3f} "
                    f"({'PASS' if res['slope_pass'] else 'FAIL'}), offset-free MAE {res['offset_free_mae_ppm']:.4f} ppm, "
-                   f"r {res['pearson_r']:.3f}")
+                   f"r {res['pearson_r'] if res['pearson_r'] is None else round(res['pearson_r'], 3)}")
     for c in res["contrasts"]:
         if c["edited"]:
             m = "missing" if c["measured_ppm"] is None else f"{c['measured_ppm']:+.4f}"

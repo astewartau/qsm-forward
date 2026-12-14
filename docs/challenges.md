@@ -227,10 +227,12 @@ small ellipsoids (radius 2.5-4 mm, 0.15-0.40 ppm above or below the tissue aroun
 least 15 mm from the brain edge and 6 mm from the labelled regions: 12 hidden features. The structures come from
 the larger nuclei of the Shi atlas (putamen, caudate, accumbens, pallidum, substantia nigra, red nucleus, four
 thalamic nuclei, dentate) or, with SynthSeg labels, caudate, putamen, pallidum, thalamus, accumbens,
-hippocampus, amygdala and ventral diencephalon. The edited structures are chosen so that their regions (both
-sides) do not touch the regions of another edited structure in the label map (no voxel among the 26 neighbours
-of another's): an edit next to another one is reconstructed with part of its neighbour's change. When fewer
-than 6 such structures fit, extra spots keep the total at 12, so the direction test below has enough features.
+hippocampus, amygdala and ventral diencephalon. No two edited regions touch in the label map (no voxel among
+the 26 neighbours of another's): an edit next to another one is reconstructed with part of its neighbour's
+change. Of 200 random draws from the seed, the first with the most edits (up to 6) is used. SynthSeg labels
+leave few gaps between deep grey structures, so on a SynthSeg head only a few sets of 6 fit (2-12 on three
+MIRROR heads); the sides and values are still random. When fewer than 6 fit, extra spots keep the total at
+12, so the direction test below has enough features.
 
 The edit size follows from what the grading needs: the edit must set the direction of the left-right
 difference against the head's own asymmetry, and what is left must show through a reconstruction's error
