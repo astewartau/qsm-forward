@@ -39,6 +39,8 @@ from scipy.ndimage import gaussian_filter
 
 import json
 import os
+
+from .checks import InputError, check_acquisition, recording_files
 import nibabel as nib
 import numpy as np
 from importlib.metadata import version as _get_version
@@ -306,8 +308,12 @@ class TissueParams:
             chisep_tissue_params = None,
             maps_B0 = None,
     ):
+        root_dir = os.path.expanduser(root_dir or "")      # "~/data" as in the README
         if isinstance(chi, str) and not os.path.exists(os.path.join(root_dir, chi)):
-            raise ValueError(f"Path to chi is invalid! ({os.path.join(root_dir, chi)})")
+            raise InputError(f"no susceptibility map at {os.path.join(root_dir, chi)}. "
+                             + (f"Is {root_dir} the head phantom folder (it holds chimodel/, maps/ and masks/; "
+                                "request the data from https://doi.org/10.34973/m20r-jt17)?" if root_dir else
+                                "Give chi as an array or an existing file."))
         self._chi = os.path.join(root_dir, chi) if isinstance(chi, str) and os.path.exists(os.path.join(root_dir, chi)) else chi if not isinstance(chi, str) else None
         self._M0 = os.path.join(root_dir, M0) if isinstance(M0, str) and os.path.exists(os.path.join(root_dir, M0)) else M0 if not isinstance(M0, str) else None
         self._R1 = os.path.join(root_dir, R1) if isinstance(R1, str) and os.path.exists(os.path.join(root_dir, R1)) else R1 if not isinstance(R1, str) else None
@@ -331,6 +337,10 @@ class TissueParams:
         self._chisep_tissue_params = chisep_tissue_params
         self._apply_mask = apply_mask
         self._maps_B0 = maps_B0
+        # R1 and R2* read from the 2019 head phantom's own files (measured at 7 T)
+        self._head_phantom_maps = bool(root_dir) and (
+            (isinstance(R1, str) and R1 == "maps/R1.nii.gz" and self._R1 is not None)
+            or (isinstance(R2star, str) and R2star == "maps/R2star.nii.gz" and self._R2star is not None))
         self._voxel_size = voxel_size
         self._affine = None
 
@@ -656,7 +666,7 @@ def adjust_affine_for_B0_direction(affine, B0_dir, shape=None):
         out[:3, 3] = p - out[:3, :3] @ c
     return out
 
-def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_dir, save_chi=True, save_mask=True, save_segmentation=True, save_field=False, save_shimmed_field=False, save_shimmed_offset_field=False, save_chi_pos=False, save_chi_neg=False, save_r2prime=False, dr=DR_KERNEL, dr_neg=None, dr_pos_map=None, dr_neg_map=None, chisep_signal=False, chisep_multicompartment=False, chisep_hc_b0=None, anisotropy=False, save_r2=False, save_dr_pos=False, save_dr_neg=False, save_t2=False, save_se=False, r2prime_source="formula", signal_factor=None):
+def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_dir, save_chi=True, save_mask=True, save_segmentation=True, save_field=False, save_shimmed_field=False, save_shimmed_offset_field=False, save_chi_pos=False, save_chi_neg=False, save_r2prime=False, dr=DR_KERNEL, dr_neg=None, dr_pos_map=None, dr_neg_map=None, chisep_signal=False, chisep_multicompartment=False, chisep_hc_b0=None, anisotropy=False, save_r2=False, save_dr_pos=False, save_dr_neg=False, save_t2=False, save_se=False, r2prime_source="formula", signal_factor=None, overwrite=False):
     """
     Simulate T2*-weighted magnitude and phase images and save the outputs in the BIDS-compliant format.
 
@@ -726,6 +736,12 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
         (see :func:`fit_r2prime`). The spin echo is simulated for the fit even when
         ``save_se`` is False (it is then not written). With "fitted", the formula
         map is written as well, as ``*_desc-formula_R2prime.nii``.
+    overwrite : bool
+        If files of the same recording (subject, session, acquisition, run and suffix) are already
+        in ``bids_dir``, delete them and the recording's ground truth first (True), or leave them and
+        print a warning (False, default).
+        A rerun with fewer echoes would otherwise leave the old later echoes next to the new files.
+        Other subjects, sessions and runs are never touched.
 
     Returns
     -------
@@ -733,6 +749,32 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
         Outputs are saved as files in the bids_dir directory.
 
     """
+
+    check_acquisition(TEs=recon_params.TEs, TR=recon_params.TR, B0=recon_params.B0,
+                      voxel_size=recon_params.voxel_size, flip_angle=recon_params.flip_angle,
+                      B0_dir=recon_params.B0_dir, peak_snr=recon_params.peak_snr)
+    if save_se:
+        check_acquisition(TEs=recon_params.se_TEs, TR=recon_params.se_TR, what="spin echo")
+
+    rec = (bids_dir, recon_params.subject, recon_params.session, recon_params.acq, recon_params.run,
+           recon_params.suffix)
+    old_files = recording_files(*rec, derivatives=False)
+    if overwrite:
+        old_files = recording_files(*rec)
+        if old_files:
+            print(f"Removing {len(old_files)} files of this recording from an earlier run...")
+        for f in old_files:
+            os.remove(f)
+    elif old_files:
+        print(f"WARNING: {bids_dir} already has {len(old_files)} files of this recording. Files this run "
+              f"writes are replaced; others (e.g. echoes a shorter run does not write) stay. Use "
+              f"overwrite=True (--overwrite) to remove them first.")
+
+    if (getattr(tissue_params, "_maps_B0", None) is None and getattr(tissue_params, "_head_phantom_maps", False)
+            and not chisep_signal and recon_params.B0 != 7):
+        print(f"WARNING: the head phantom's R1 and R2* maps are 7 T and are used unchanged at "
+              f"{recon_params.B0} T. Pass TissueParams(..., maps_B0=7) to scale them to 3 T as "
+              f"'qsm-forward head' does.")
 
     # create output directories
     print("Creating output directory...")
@@ -1082,7 +1124,8 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
             'FlipAngle': recon_params.flip_angle,
             'B0_dir': recon_params.B0_dir.tolist(),
             'PhaseOffset': recon_params.generate_phase_offset or phase_offset != 0,
-            'ShimmField': recon_params.generate_shim_field,
+            'ShimField': recon_params.generate_shim_field,
+            'ShimmField': recon_params.generate_shim_field,     # misspelt; kept for existing readers
             'VoxelSize': grid.voxel_size.tolist(),
             'SliceThickness': grid.slice_thickness,
             'SliceGap': grid.slice_gap,
@@ -1235,7 +1278,7 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
         readme_file.write(f"Generated using qsm-forward ({get_version()})\n")
         readme_file.write(f"\nDescribe your dataset here.\n")
     
-    print("Done!")
+    print(f"Done! Wrote {subject_dir} and the ground truth in {subject_dir_deriv}")
 
 
 def generate_field(chi, mask=None, voxel_size=[1, 1, 1], B0_dir=[0, 0, 1]):

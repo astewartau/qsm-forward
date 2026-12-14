@@ -173,3 +173,51 @@ def test_fit_r2star_chi_slope_recovers_a_known_slope():
     r2s = 20 + 120 * chi + rng.normal(0, 1, regions.shape)
     fit = challenge.fit_r2star_chi_slope(r2s, chi, regions, np.ones(regions.shape, bool))
     assert fit["slope_per_ppm"] == pytest.approx(120, rel=0.05) and fit["pearson_r"] > 0.99
+
+
+def test_grade_chi_map_uses_the_tolerance_flags(case, tmp_path, capsys):
+    ans = case[1]["answer_dir"]
+    img = nib.load(os.path.join(ans, "chi.nii.gz"))
+    wrong = str(tmp_path / "wrong.nii.gz")
+    nib.save(nib.Nifti1Image(np.asarray(img.dataobj, np.float32) * 3.0, img.affine), wrong)
+    capsys.readouterr()
+    assert challenge.main(["grade", ans, "--chi-map", wrong, "--json"]) == 0
+    strict = json.loads(capsys.readouterr().out)
+    assert strict["tolerances"]["contrast_abs_ppm"] == 0.015
+    assert not all(c["pass"] for c in strict["contrasts"] if c["edited"])
+    assert challenge.main(["grade", ans, "--chi-map", wrong, "--json", "--tolerance", "5",
+                           "--relative-tolerance", "3"]) == 0
+    loose = json.loads(capsys.readouterr().out)
+    assert loose["tolerances"]["contrast_abs_ppm"] == 5 and loose["tolerances"]["contrast_rel"] == 3
+    assert all(c["pass"] for c in loose["contrasts"] if c["edited"])
+
+
+def test_case_refuses_a_used_folder_unless_overwrite(tmp_path):
+    chi, mag, brain, regions = _head()
+    subject = {"chi": chi, "magnitude": mag, "mask": brain, "regions": regions, "region_names": NAMES,
+               "TEs": TES, "B0": 3.0, "B0_dir": [0.0, 0.0, 1.0], "TR": 0.035, "flip_angle": 15.0,
+               "voxel_size": list(VOX), "affine": None, "noise_sigma": 0.0, "tissue_labels": None}
+    kw = dict(subject=subject, upsample=1.0, log=lambda *a: None)
+    out = str(tmp_path / "c")
+    cases.make_case(out, 1, "intact", **kw)
+    with pytest.raises(challenge.InputError, match="--overwrite"):
+        cases.make_case(out, 2, "intact", **kw)
+    (tmp_path / "c" / "answers" / "notes.txt").write_text("mine")
+    cases.make_case(out, 2, "intact", overwrite=True, **kw)
+    assert json.load(open(os.path.join(out, "answers", "generation.json")))["seed"] == 2
+    assert (tmp_path / "c" / "answers" / "notes.txt").read_text() == "mine"       # only our files are removed
+
+
+def test_make_warns_on_a_used_folder_and_overwrite_clears_old_echoes(tmp_path):
+    chi, mag, brain, regions = _head()
+    logs = []
+    kw = dict(noise_sigma=0.0, upsample=1.0, log=logs.append, seed=1,
+              task_dir=str(tmp_path / "task"), answer_dir=str(tmp_path / "answers"))
+    challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, **kw)
+    challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, acq_TEs=TES[:2], **kw)
+    assert any("WARNING" in m for m in logs)
+    anat = tmp_path / "task" / "sub-01" / "anat"
+    assert (anat / f"sub-01_echo-{len(TES)}_part-mag_MEGRE.nii.gz").exists()      # earlier behaviour kept
+    challenge.make_challenge(chi, mag, brain, regions, NAMES, TES, VOX, acq_TEs=TES[:2], overwrite=True, **kw)
+    assert sorted(os.listdir(anat)) == sorted(f"sub-01_echo-{i}_part-{p}_MEGRE.{x}" for i in (1, 2)
+                                              for p in ("mag", "phase") for x in ("nii.gz", "json"))

@@ -246,8 +246,9 @@ class TestFileOutputIntegration:
             fake_data_dir = os.path.join(temp_dir, "nonexistent_data")
             bids_dir = os.path.join(temp_dir, "bids_output")
             
-            # Mock the TissueParams to avoid needing actual head phantom data
-            with patch('qsm_forward.TissueParams') as mock_tissue_params:
+            # Mock the TissueParams (and the data folder check) to avoid needing actual head phantom data
+            with patch('qsm_forward.TissueParams') as mock_tissue_params, \
+                    patch('qsm_forward.main.check_head_data'):
                 # Configure the mock to behave like it has the necessary data
                 mock_instance = MagicMock()
                 mock_tissue_params.return_value = mock_instance

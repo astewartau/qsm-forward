@@ -18,9 +18,101 @@ Includes code for:
 
 ## Install
 
-```
+```bash
 pip install qsm-forward
 ```
+
+The hidden-truth cases (`qsm-forward-challenge case`, `download-shi`) are newer than the last
+release; until the next one, install from GitHub:
+
+```bash
+pip install "git+https://github.com/astewartau/qsm-forward"
+```
+
+## Quickstart
+
+A simple phantom, no data needed (about 5 s and 1 GB of memory):
+
+```bash
+qsm-forward simple bids
+```
+
+```
+├── .bidsignore
+├── README
+├── dataset_description.json
+├── derivatives
+│   └── qsm-forward
+│       ├── dataset_description.json
+│       └── sub-1
+│           └── anat
+│               ├── sub-1_Chimap.nii
+│               ├── sub-1_dseg.nii
+│               └── sub-1_mask.nii
+└── sub-1
+    └── anat
+        ├── sub-1_echo-1_part-mag_MEGRE.json
+        ├── sub-1_echo-1_part-mag_MEGRE.nii
+        ├── sub-1_echo-1_part-phase_MEGRE.json
+        ├── sub-1_echo-1_part-phase_MEGRE.nii
+        ├── sub-1_echo-2_part-mag_MEGRE.json
+        ├── sub-1_echo-2_part-mag_MEGRE.nii
+        ├── sub-1_echo-2_part-phase_MEGRE.json
+        ├── sub-1_echo-2_part-phase_MEGRE.nii
+        ├── sub-1_echo-3_part-mag_MEGRE.json
+        ├── sub-1_echo-3_part-mag_MEGRE.nii
+        ├── sub-1_echo-3_part-phase_MEGRE.json
+        ├── sub-1_echo-3_part-phase_MEGRE.nii
+        ├── sub-1_echo-4_part-mag_MEGRE.json
+        ├── sub-1_echo-4_part-mag_MEGRE.nii
+        ├── sub-1_echo-4_part-phase_MEGRE.json
+        └── sub-1_echo-4_part-phase_MEGRE.nii
+```
+
+Magnitude and phase are in `bids/sub-1/anat`; the susceptibility truth (`*_Chimap.nii`, ppm), brain
+mask and segmentation are in `bids/derivatives/qsm-forward`. The defaults are 7 T, four echoes
+(4, 12, 20, 28 ms), 1 mm voxels and no noise; `qsm-forward simple --help` lists every option with its
+default. Times are in seconds and the field in tesla: `--TEs 4 12 20` is rejected with a hint that
+it looks like milliseconds. Running again into the same folder replaces the files it writes and
+warns about older ones (for example, echoes a shorter run does not write); `--overwrite` removes them
+first.
+
+A realistic head from the public Shi et al. 2022 data, as a hidden-truth case with random edits
+(about 330 MB download, 4 minutes and 4 GB of memory):
+
+```bash
+qsm-forward-challenge download-shi 1 --out shi
+qsm-forward-challenge case --shi-raw shi/raw/subject1/1.mat --shi-processed shi/processed/Subject1 --out cases/c001
+qsm-forward-challenge grade cases/c001/answers --chi-map cases/c001/answers/chi.nii.gz   # the truth itself passes
+```
+
+Give `cases/c001/task` to the solver and grade the χ map it returns. Leave out the edits
+(`--augmentations intact`) for a plain simulation of the head. The notebooks in
+[`notebooks/`](notebooks/) walk through both, and the hidden-truth case end to end.
+
+## Which command or function for which task
+
+| Task | Command line | Python |
+|---|---|---|
+| Simple phantom, no data needed | `qsm-forward simple OUT` | `TissueParams(chi=generate_susceptibility_phantom(...))` + `generate_bids` |
+| Head from the 2019 QSM challenge phantom (data on request from [Donders](https://doi.org/10.34973/m20r-jt17)) | `qsm-forward head DATA OUT` | `TissueParams(DATA, maps_B0=7)` + `generate_bids` |
+| Head from the Shi et al. 2022 data, no edits | `qsm-forward-challenge download-shi N`, then `qsm-forward-challenge case ... --augmentations intact` or `make` without `--values` | `cases.make_case(out, augmentations="intact", **cases.download_shi(N, "shi"))` |
+| Head from any in vivo χ map and multi-echo magnitude | `qsm-forward-challenge make --chi ... --magnitude ... --mask ... --regions ... --region-names ... --source-TEs ...` | `phantoms.build_invivo_phantom` + `phantoms.simulate_acquisition` |
+| Strong sources, lesions, calcifications | the script [`examples/invivo_phantoms.py`](qsm_forward/examples/invivo_phantoms.py) | `phantoms.insert_sources` |
+| Challenge task with chosen edits | `qsm-forward-challenge values -o v.yaml`, then `make --values v.yaml` | `challenge.make_challenge(values=...)` |
+| Hidden-truth case with random edits | `qsm-forward-challenge case` | `cases.make_case` |
+| Grade a χ map or region means | `qsm-forward-challenge grade ANSWERS --chi-map MAP` or `grade ANSWERS means.csv` | `cases.grade_case`, `challenge.grade` |
+| Chi-separation phantom | `qsm-forward chi-sep DATA OUT --preset NAME` | `chisep.generate_chisep_bids(DATA, OUT, chisep.preset(NAME))` |
+| Degraded derived inputs of a chi-sep phantom | `qsm-forward degrade OUT` | `degrade.degrade_bids` |
+| 2D multi-slice | `--voxel-size 1 1 3 --slice-phase-offsets interleaved --slice-gap 1` | `ReconParams(slice_phase_offsets=..., slice_gap=...)` |
+| Oblique B0 | `--B0-dir X Y Z` | `ReconParams(B0_dir=...)` |
+| Add noise afterwards | | `phantoms.add_bids_noise` |
+
+**Python and the command line.** `qsm-forward head` scales the head phantom's 7 T R1 and R2* maps
+to the simulated field (`maps_B0=7`). In Python, `TissueParams(DATA)` uses them unchanged unless you
+pass `maps_B0=7`, as before, and prints a warning when the field is not 7 T. The CLI also sets
+`random_seed=42` and `suffix="MEGRE"`, where `ReconParams` defaults to no seed and to `MEGRE` (several
+echoes) or `T2starw` (one echo).
 
 ## Example using simulated sources
 
@@ -49,39 +141,44 @@ if __name__ == "__main__":
 ```
 
 ```
-bids/
+├── .bidsignore
+├── README
+├── dataset_description.json
+├── derivatives
+│   └── qsm-forward
+│       ├── dataset_description.json
+│       └── sub-simulated-sources
+│           └── anat
+│               ├── sub-simulated-sources_Chimap.nii
+│               ├── sub-simulated-sources_dseg.nii
+│               └── sub-simulated-sources_mask.nii
 └── sub-simulated-sources
-    └── ses-1
-        ├── anat
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-1_part-mag_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-1_part-mag_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-1_part-phase_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-1_part-phase_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-2_part-mag_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-2_part-mag_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-2_part-phase_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-2_part-phase_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-3_part-mag_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-3_part-mag_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-3_part-phase_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-3_part-phase_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-4_part-mag_MEGRE.json
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-4_part-mag_MEGRE.nii
-        │   ├── sub-simulated-sources_ses-1_run-1_echo-4_part-phase_MEGRE.json
-        │   └── sub-simulated-sources_ses-1_run-1_echo-4_part-phase_MEGRE.nii
-        └── extra_data
-            ├── sub-simulated-sources_ses-1_run-1_chi.nii
-            ├── sub-simulated-sources_ses-1_run-1_mask.nii
-            └── sub-simulated-sources_ses-1_run-1_segmentation.nii
+    └── anat
+        ├── sub-simulated-sources_echo-1_part-mag_MEGRE.json
+        ├── sub-simulated-sources_echo-1_part-mag_MEGRE.nii
+        ├── sub-simulated-sources_echo-1_part-phase_MEGRE.json
+        ├── sub-simulated-sources_echo-1_part-phase_MEGRE.nii
+        ├── sub-simulated-sources_echo-2_part-mag_MEGRE.json
+        ├── sub-simulated-sources_echo-2_part-mag_MEGRE.nii
+        ├── sub-simulated-sources_echo-2_part-phase_MEGRE.json
+        ├── sub-simulated-sources_echo-2_part-phase_MEGRE.nii
+        ├── sub-simulated-sources_echo-3_part-mag_MEGRE.json
+        ├── sub-simulated-sources_echo-3_part-mag_MEGRE.nii
+        ├── sub-simulated-sources_echo-3_part-phase_MEGRE.json
+        ├── sub-simulated-sources_echo-3_part-phase_MEGRE.nii
+        ├── sub-simulated-sources_echo-4_part-mag_MEGRE.json
+        ├── sub-simulated-sources_echo-4_part-mag_MEGRE.nii
+        ├── sub-simulated-sources_echo-4_part-phase_MEGRE.json
+        └── sub-simulated-sources_echo-4_part-phase_MEGRE.nii
 ```
 
-Some repesentative images including the mask, first and last-echo phase image, and ground truth susceptibility (chi):
+Some representative images including the mask, first and last-echo phase image, and ground truth susceptibility (chi):
 
 ![simulated sources](images/sources.png)
 
 ## Example using head phantom data
 
-In this example, we generate a BIDS-compliant dataset based on the [realistic in-silico head phantom](https://doi.org/10.34973/m20r-jt17). If you have access to the head phantom, you need to retain the `data` directory which provides relevant tissue parameters:
+In this example, we generate a BIDS-compliant dataset based on the [realistic in-silico head phantom](https://doi.org/10.34973/m20r-jt17). If you have access to the head phantom, you need to retain the `data` directory which provides relevant tissue parameters (`chimodel/`, `maps/` and `masks/`). Its R1 and R2* maps are 7 T: add `maps_B0=7` to `TissueParams` when you simulate another field strength, as `qsm-forward head` does.
 
 ```python
 import qsm_forward
@@ -105,76 +202,37 @@ if __name__ == "__main__":
 
 ```
 bids/
+├── .bidsignore
+├── README
+├── dataset_description.json
+├── derivatives
+│   └── qsm-forward
+│       ├── dataset_description.json
+│       └── sub-1
+│           ├── ses-0p8
+│           │   └── anat
+│           │       ├── sub-1_ses-0p8_Chimap.nii
+│           │       ├── sub-1_ses-0p8_dseg.nii
+│           │       └── sub-1_ses-0p8_mask.nii
+│           ├── ses-1p0   (the same files with ses-1p0)
+│           └── ses-1p2   (the same files with ses-1p2)
 └── sub-1
     ├── ses-0p8
-    │   ├── anat
-    │   │   ├── sub-1_ses-0p8_run-1_echo-1_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-1_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-1_part-phase_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-1_part-phase_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-2_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-2_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-2_part-phase_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-2_part-phase_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-3_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-3_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-3_part-phase_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-3_part-phase_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-4_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-0p8_run-1_echo-4_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-0p8_run-1_echo-4_part-phase_MEGRE.json
-    │   │   └── sub-1_ses-0p8_run-1_echo-4_part-phase_MEGRE.nii
-    │   └── extra_data
-    │       ├── sub-1_ses-0p8_run-1_chi.nii
-    │       ├── sub-1_ses-0p8_run-1_mask.nii
-    │       └── sub-1_ses-0p8_run-1_segmentation.nii
-    ├── ses-1p0
-    │   ├── anat
-    │   │   ├── sub-1_ses-1p0_run-1_echo-1_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-1_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-1_part-phase_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-1_part-phase_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-2_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-2_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-2_part-phase_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-2_part-phase_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-3_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-3_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-3_part-phase_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-3_part-phase_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-4_part-mag_MEGRE.json
-    │   │   ├── sub-1_ses-1p0_run-1_echo-4_part-mag_MEGRE.nii
-    │   │   ├── sub-1_ses-1p0_run-1_echo-4_part-phase_MEGRE.json
-    │   │   └── sub-1_ses-1p0_run-1_echo-4_part-phase_MEGRE.nii
-    │   └── extra_data
-    │       ├── sub-1_ses-1p0_run-1_chi.nii
-    │       ├── sub-1_ses-1p0_run-1_mask.nii
-    │       └── sub-1_ses-1p0_run-1_segmentation.nii
-    └── ses-1p2
-        ├── anat
-        │   ├── sub-1_ses-1p2_run-1_echo-1_part-mag_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-1_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-1_part-phase_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-1_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-2_part-mag_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-2_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-2_part-phase_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-2_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-3_part-mag_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-3_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-3_part-phase_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-3_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-4_part-mag_MEGRE.json
-        │   ├── sub-1_ses-1p2_run-1_echo-4_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-1p2_run-1_echo-4_part-phase_MEGRE.json
-        │   └── sub-1_ses-1p2_run-1_echo-4_part-phase_MEGRE.nii
-        └── extra_data
-            ├── sub-1_ses-1p2_run-1_chi.nii
-            ├── sub-1_ses-1p2_run-1_mask.nii
-            └── sub-1_ses-1p2_run-1_segmentation.nii
+    │   └── anat
+    │       ├── sub-1_ses-0p8_echo-1_part-mag_MEGRE.json
+    │       ├── sub-1_ses-0p8_echo-1_part-mag_MEGRE.nii
+    │       ├── sub-1_ses-0p8_echo-1_part-phase_MEGRE.json
+    │       ├── sub-1_ses-0p8_echo-1_part-phase_MEGRE.nii
+    │       ├── ...   (echoes 2 and 3)
+    │       ├── sub-1_ses-0p8_echo-4_part-mag_MEGRE.json
+    │       ├── sub-1_ses-0p8_echo-4_part-mag_MEGRE.nii
+    │       ├── sub-1_ses-0p8_echo-4_part-phase_MEGRE.json
+    │       └── sub-1_ses-0p8_echo-4_part-phase_MEGRE.nii
+    ├── ses-1p0   (the same files with ses-1p0)
+    └── ses-1p2   (the same files with ses-1p2)
 ```
 
-Some repesentative images including the ground truth chi map, first-echo magnitude image, and first and last-echo phase images:
+Some representative images including the ground truth chi map, first-echo magnitude image, and first and last-echo phase images:
 
 ![head phantom](images/head_phantom.png)
 
@@ -185,7 +243,7 @@ import qsm_forward
 import numpy as np
 
 if __name__ == "__main__":
-    tissue_params = qsm_forward.TissueParams(root_dir="~/data", chi="ChiModelMIX.nii.gz")
+    tissue_params = qsm_forward.TissueParams(root_dir="~/data")
     
     recon_params_all = [
         qsm_forward.ReconParams(voxel_size=voxel_size, session=session, TEs=TEs, TR=TR, flip_angle=flip_angle, random_seed=42, suffix=suffix, save_phase=save_phase)
@@ -200,35 +258,42 @@ if __name__ == "__main__":
 ```
 
 ```
-bids/
+├── .bidsignore
+├── README
+├── dataset_description.json
+├── derivatives
+│   └── qsm-forward
+│       ├── dataset_description.json
+│       └── sub-1
+│           └── ses-0p64
+│               └── anat
+│                   ├── sub-1_ses-0p64_Chimap.nii
+│                   ├── sub-1_ses-0p64_dseg.nii
+│                   └── sub-1_ses-0p64_mask.nii
 └── sub-1
     └── ses-0p64
-        ├── anat
-        │   ├── sub-1_ses-0p64_run-1_echo-1_part-mag_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-1_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-1_part-phase_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-1_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-2_part-mag_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-2_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-2_part-phase_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-2_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-3_part-mag_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-3_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-3_part-phase_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-3_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-4_part-mag_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-4_part-mag_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_echo-4_part-phase_MEGRE.json
-        │   ├── sub-1_ses-0p64_run-1_echo-4_part-phase_MEGRE.nii
-        │   ├── sub-1_ses-0p64_run-1_T1w.json
-        │   └── sub-1_ses-0p64_run-1_T1w.nii
-        └── extra_data
-            ├── sub-1_ses-0p64_run-1_chi.nii
-            ├── sub-1_ses-0p64_run-1_mask.nii
-            └── sub-1_ses-0p64_run-1_segmentation.nii
+        └── anat
+            ├── sub-1_ses-0p64_T1w.json
+            ├── sub-1_ses-0p64_T1w.nii
+            ├── sub-1_ses-0p64_echo-1_part-mag_T2starw.json
+            ├── sub-1_ses-0p64_echo-1_part-mag_T2starw.nii
+            ├── sub-1_ses-0p64_echo-1_part-phase_T2starw.json
+            ├── sub-1_ses-0p64_echo-1_part-phase_T2starw.nii
+            ├── sub-1_ses-0p64_echo-2_part-mag_T2starw.json
+            ├── sub-1_ses-0p64_echo-2_part-mag_T2starw.nii
+            ├── sub-1_ses-0p64_echo-2_part-phase_T2starw.json
+            ├── sub-1_ses-0p64_echo-2_part-phase_T2starw.nii
+            ├── sub-1_ses-0p64_echo-3_part-mag_T2starw.json
+            ├── sub-1_ses-0p64_echo-3_part-mag_T2starw.nii
+            ├── sub-1_ses-0p64_echo-3_part-phase_T2starw.json
+            ├── sub-1_ses-0p64_echo-3_part-phase_T2starw.nii
+            ├── sub-1_ses-0p64_echo-4_part-mag_T2starw.json
+            ├── sub-1_ses-0p64_echo-4_part-mag_T2starw.nii
+            ├── sub-1_ses-0p64_echo-4_part-phase_T2starw.json
+            └── sub-1_ses-0p64_echo-4_part-phase_T2starw.nii
 ```
 
-Some repesentative images including the T2starw and T1w magnitude images:
+Some representative images including the T2starw and T1w magnitude images:
 
 ![T1w and T2starw](images/t1w.png)
 
@@ -369,11 +434,16 @@ random value per seed). The answers go to a separate folder. Region values are s
 file, and runs are reproducible from a seed.
 
 ```bash
+qsm-forward-challenge download-shi 1 --out shi           # shi/raw/subject1/1.mat, shi/processed/Subject1
 qsm-forward-challenge values -o my-values.yaml          # edit: keep / set / offset / scale per region
-qsm-forward-challenge make --shi-raw subject1/1.mat --shi-processed Subject1 \
-    --values my-values.yaml --seed 7 --out tasks/s1-seed7  # -> task/ and answers/
-qsm-forward-challenge grade tasks/s1-seed7/answers submission.csv
+qsm-forward-challenge make --shi-raw shi/raw/subject1/1.mat --shi-processed shi/processed/Subject1 \
+    --values my-values.yaml --out tasks/s1               # -> task/ and answers/
+qsm-forward-challenge grade tasks/s1/answers submission.csv
 ```
+
+`qsm-forward-challenge case` makes hidden-truth cases with random, seeded edits and grades the
+solver's χ map (see the quickstart above). The run log shows progress and the output folders only;
+the edits and the seed are in the answers folder.
 
 Guide (download, run, edit values, outputs, grading, what could still allow cheating):
 [docs/challenges.md](docs/challenges.md).

@@ -48,6 +48,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from . import phantoms
+from .checks import InputError, check_acquisition, nonempty
 
 # ---------------------------------------------------------------------------------------------
 # Shi et al. 2022 χ atlas (atlas_modified_N.nii.gz; ids and abbreviations from the dataset's
@@ -80,6 +81,45 @@ SHI_FLIP_DEG = 20.0
 
 ACTIONS = ("keep", "set", "offset", "scale", "reference")
 TASK_SUBJECT = "01"
+
+# Default pass threshold of a left-right contrast, for both graders (grade for region means,
+# qsm_forward.cases.grade_case for χ maps): |error| <= abs + rel x |true difference|. Calibrated on
+# QSMxT runs with five dipole inversions (see qsm_forward.cases.DEFAULT_TOLERANCES).
+CONTRAST_TOLERANCE_PPM = 0.015
+CONTRAST_TOLERANCE_REL = 0.40
+
+# What make_challenge writes, so --overwrite removes only these
+_TASK_ENTRIES = (f"sub-{TASK_SUBJECT}", "dataset_description.json", os.path.join("derivatives", "regions"))
+_ANSWER_FILES = ("answer_key.csv", "answer_key.json", "chi.nii.gz", "mask.nii.gz", "regions.nii.gz",
+                 "local_field.nii.gz", "regions.tsv", "values_used.yaml", "generation.json", "grading_spec.json")
+
+
+def clear_outputs(task_dir: str, answer_dir: str) -> None:
+    """Remove what :func:`make_challenge` writes to ``task_dir`` and ``answer_dir`` (nothing else)."""
+    for e in _TASK_ENTRIES:
+        p = os.path.join(task_dir, e)
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+        elif os.path.exists(p):
+            os.remove(p)
+    for f in _ANSWER_FILES:
+        p = os.path.join(answer_dir, f)
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def _check_outputs(task_dir, answer_dir, overwrite, log):
+    full = [d for d in (task_dir, answer_dir) if nonempty(d)]
+    if not full:
+        return
+    if overwrite:
+        clear_outputs(task_dir, answer_dir)
+    elif overwrite is None:
+        log(f"WARNING: {' and '.join(full)} already hold files; files from an earlier run that this run "
+            f"does not write (e.g. later echoes) stay. Use --overwrite (overwrite=True) to remove them first.")
+    else:
+        raise InputError(f"{' and '.join(full)} already hold files. Choose another output folder, or use "
+                         f"--overwrite (overwrite=True) to replace them.")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -121,6 +161,33 @@ def _shi_affine(shape, atlas):
     return a
 
 
+def _shi_subject_number(path: str, pattern: str):
+    import re
+    nums = [int(m.group(1)) for part in os.path.normpath(os.path.abspath(path)).split(os.sep)
+            for m in [re.fullmatch(pattern, part)] if m]
+    return nums[-1] if nums else None
+
+
+def check_shi_paths(raw_mat: str, processed_dir: str) -> None:
+    """Raise :class:`qsm_forward.checks.InputError` if a Shi subject's files are missing or the raw
+    file and the processed folder name different subjects (``.../subjectN/1.mat`` and
+    ``.../SubjectN``). All Shi subjects share one grid, so a mix-up would otherwise run and pair one
+    subject's magnitude with another's χ."""
+    hint = " 'qsm-forward-challenge download-shi N' (or qsm_forward.cases.download_shi) fetches a subject."
+    if not os.path.isfile(raw_mat):
+        raise InputError(f"no Shi raw file at {raw_mat}.{hint}")
+    missing = [f for f in ("cosmos1.nii.gz", "mask1.nii.gz", "atlas_modified_1.nii.gz")
+               if not os.path.isfile(os.path.join(processed_dir, f))]
+    if missing:
+        raise InputError(f"{processed_dir} is missing {', '.join(missing)}; it should be one subject's "
+                         f"processed folder (shi/processed/SubjectN).{hint}")
+    a = _shi_subject_number(raw_mat, r"subject(\d+)")
+    b = _shi_subject_number(processed_dir, r"Subject(\d+)")
+    if a is not None and b is not None and a != b:
+        raise InputError(f"the raw file is subject {a} ({raw_mat}) but the processed folder is subject {b} "
+                         f"({processed_dir}); give the same subject's files")
+
+
 def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> dict:
     """Read one Shi et al. 2022 subject as downloaded from OSF.
 
@@ -139,6 +206,7 @@ def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> 
         raise ImportError("reading the Shi raw .mat files needs h5py (pip install h5py)") from e
     if orientation != 1:
         raise ValueError("only orientation 1 is on the COSMOS grid")
+    check_shi_paths(raw_mat, processed_dir)
     cos_img = nib.load(os.path.join(processed_dir, "cosmos1.nii.gz"))
     chi = cos_img.get_fdata(dtype=np.float32)
     mask = np.asarray(nib.load(os.path.join(processed_dir, "mask1.nii.gz")).dataobj) > 0
@@ -393,7 +461,8 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
                    give_labels: bool = False, halo_mm: float = 1.5, work_dir: Optional[str] = None,
                    keep_work: bool = False, source: Optional[dict] = None, clean: Optional[dict] = None,
                    workers: int = 2, r2star_coupling: bool = True, sources: Optional[list] = None,
-                   source_edge_mm: float = 15.0, source_region_gap_mm: float = 6.0, log=print) -> dict:
+                   source_edge_mm: float = 15.0, source_region_gap_mm: float = 6.0, log=print,
+                   overwrite: Optional[bool] = None) -> dict:
     """Build one challenge: task folder (handed to the solver) and answer folder (kept back).
 
     ``chi``, ``magnitude`` (echoes last), ``mask``, ``regions`` are on one grid of ``voxel_size``
@@ -416,8 +485,18 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
 
     ``give_labels`` (default False) puts the region label map in the task folder. Without it the task
     holds only what a scanner gives (magnitude, phase, sidecars); grading from a χ map works either way.
+
+    ``overwrite``: if the task or answer folder already holds files, remove what an earlier run wrote
+    (True), refuse with :class:`qsm_forward.checks.InputError` (False), or carry on with a warning
+    (None, default; files this run does not write stay).
     """
     t_start = _now()
+    check_acquisition(TEs=TEs, TR=TR, B0=B0, voxel_size=voxel_size, flip_angle=flip_angle, B0_dir=B0_dir,
+                      what="source")
+    check_acquisition(TEs=acq_TEs, B0=acq_B0, voxel_size=acq_voxel_size, what="simulated")
+    if acq_TEs is not None:
+        check_acquisition(TEs=acq_TEs, TR=TR, what="simulated")
+    _check_outputs(task_dir, answer_dir, overwrite, log)
     if seed is None:          # a short seed can be recovered from the noise in the task images
         import secrets
         seed = secrets.randbits(128)
@@ -654,6 +733,16 @@ def _version():
 # grading
 
 
+def load_answer_key(answer_dir: str) -> dict:
+    """The answer key (``answer_key.json``) of an answer folder written by :func:`make_challenge`."""
+    p = os.path.join(answer_dir, "answer_key.json")
+    if not os.path.exists(p):
+        raise InputError(f"{answer_dir} is not an answer folder (it has no answer_key.json). Give the "
+                         f"'answers' folder that 'make' or 'case' wrote, e.g. cases/c001/answers.")
+    with open(p) as fh:
+        return json.load(fh)
+
+
 def read_submission(path: str) -> dict:
     """Region means from a CSV/TSV with columns ``region`` and ``chi_ppm`` (or ``mean_ppm``)."""
     with open(path, newline="", encoding="utf-8-sig") as fh:     # utf-8-sig: Excel's BOM
@@ -675,7 +764,8 @@ def read_submission(path: str) -> dict:
     return out
 
 
-def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.01, relative_tolerance: float = 0.35) -> dict:
+def grade(answer_dir: str, submission: dict, tolerance_ppm: float = CONTRAST_TOLERANCE_PPM,
+          relative_tolerance: float = CONTRAST_TOLERANCE_REL) -> dict:
     """Score region means against the answer key, without depending on the χ reference.
 
     - ``contrasts``: each left - right difference of the answer key; a contrast passes if
@@ -687,7 +777,7 @@ def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.01, relati
       any constant reference offset cancels): MAE, RMSE and Pearson r; ``coverage`` is the fraction
       of the answer key's regions submitted.
     """
-    key = json.load(open(os.path.join(answer_dir, "answer_key.json")))
+    key = load_answer_key(answer_dir)
     truth = {r["region"]: r["true_mean_ppm"] for r in key["regions"] if r["true_mean_ppm"] is not None}
     edited = {r["region"] for r in key["regions"] if r["action"] != "keep"}
     sub = {k: v for k, v in submission.items() if v is not None and np.isfinite(v)}
@@ -730,14 +820,20 @@ def grade(answer_dir: str, submission: dict, tolerance_ppm: float = 0.01, relati
 def _parser():
     import argparse
 
-    ap = argparse.ArgumentParser(prog="qsm-forward-challenge", description="QSM challenge datasets with "
-                                 "edited regional susceptibility (see docs/challenges.md).")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    from .checks import help_formatter
+    from .qsm_forward import get_version
+    fmt = help_formatter()
+    ap = argparse.ArgumentParser(prog="qsm-forward-challenge", formatter_class=fmt, description="QSM challenge "
+                                 "datasets with edited regional susceptibility (see docs/challenges.md).")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{make,case,download-shi,values,grade}")
 
-    m = sub.add_parser("make", help="build a task folder and an answer folder")
+    m = sub.add_parser("make", formatter_class=fmt, help="build a task folder and an answer folder "
+                       "(without --values: a plain simulation of the source, no edits)")
     src = m.add_argument_group("source (Shi et al. 2022 as downloaded from OSF, or generic NIfTI)")
-    src.add_argument("--shi-raw", help="raw orientation-1 file of one subject (OSF y6rc3: subjectN/1.mat)")
-    src.add_argument("--shi-processed", help="the same subject's processed folder (OSF yfms7: train_data/SubjectN or test_data/SubjectN)")
+    src.add_argument("--shi-raw", help="raw orientation-1 file of one subject, e.g. shi/raw/subject1/1.mat "
+                     "(from 'download-shi')")
+    src.add_argument("--shi-processed", help="the same subject's processed folder, e.g. shi/processed/Subject1")
     src.add_argument("--chi", help="generic: χ map (ppm), e.g. COSMOS")
     src.add_argument("--magnitude", help="generic: multi-echo magnitude, echoes last (4-D)")
     src.add_argument("--mask", help="generic: brain mask")
@@ -760,17 +856,21 @@ def _parser():
     m.add_argument("--voxel-size", type=float, nargs=3, default=None, help="simulated voxel size (mm); default the source's")
     m.add_argument("--noise-sigma", type=float, default=None,
                    help="complex noise σ in the source magnitude's units; default: estimated from the source; 0: none")
-    m.add_argument("--upsample", type=float, default=1.5, help="simulate on a grid this many times finer (default 1.5)")
-    m.add_argument("--halo-mm", type=float, default=1.5, help="blend edits into unlabelled tissue within this distance")
+    m.add_argument("--upsample", type=float, default=1.5, help="simulate on a grid this many times finer")
+    m.add_argument("--halo-mm", type=float, default=1.5, help="blend edits into unlabelled tissue within this distance (mm)")
     m.add_argument("--with-labels", action="store_true", help="also put the region label map in the task folder "
                    "(default: only magnitude, phase and sidecars, as from a scanner)")
     m.add_argument("--no-r2star-coupling", action="store_true", help="keep the source R2* in edited regions")
     m.add_argument("--workers", type=int, default=2, help="FFT threads")
     m.add_argument("--keep-work", action="store_true", help="keep the intermediate simulation folder")
+    m.add_argument("--overwrite", action="store_true", help="remove the files of an earlier run in the task and "
+                   "answer folders first (without it, an earlier run's files are kept, with a warning)")
 
-    c = sub.add_parser("case", help="build a hidden-truth case with random, seeded edits (qsm_forward.cases)")
-    c.add_argument("--shi-raw", required=True, help="raw orientation-1 file of one subject (OSF y6rc3: subjectN/1.mat)")
-    c.add_argument("--shi-processed", required=True, help="the same subject's processed folder (OSF yfms7)")
+    c = sub.add_parser("case", formatter_class=fmt,
+                       help="build a hidden-truth case with random, seeded edits (qsm_forward.cases)")
+    c.add_argument("--shi-raw", required=True, help="raw orientation-1 file of one subject, e.g. "
+                   "shi/raw/subject1/1.mat (from 'download-shi')")
+    c.add_argument("--shi-processed", required=True, help="the same subject's processed folder, e.g. shi/processed/Subject1")
     c.add_argument("--seed", type=int, default=None, help="seeds every random choice: regions, values, sources, noise. "
                    "Default: a random 128-bit seed, recorded only in the answers. A short seed can be found from the "
                    "noise in the task images, so keep any seed you give secret")
@@ -781,22 +881,27 @@ def _parser():
     c.add_argument("--TEs", type=float, nargs="+", default=None, help="simulated echo times (s); default the source's")
     c.add_argument("--B0", type=float, default=None, help="simulated field strength (T); default the source's")
     c.add_argument("--workers", type=int, default=2, help="FFT threads")
+    c.add_argument("--overwrite", action="store_true", help="replace a case already in --out (without it, a "
+                   "non-empty task or answers folder is an error)")
 
-    dl = sub.add_parser("download-shi", help="download one Shi et al. 2022 subject from OSF (about 330 MB)")
-    dl.add_argument("subject", type=int, choices=range(1, 9), help="subject number, 1-8")
-    dl.add_argument("--out", default="shi", help="folder (default ./shi)")
+    dl = sub.add_parser("download-shi", formatter_class=fmt,
+                        help="download one Shi et al. 2022 subject from OSF (about 330 MB)")
+    dl.add_argument("subject", type=int, choices=range(1, 9), metavar="N", help="subject number, 1-8")
+    dl.add_argument("--out", default="shi", help="folder; writes <out>/raw/subjectN/1.mat and <out>/processed/SubjectN")
 
-    v = sub.add_parser("values", help="write a values file to edit")
-    v.add_argument("--example", default="shi-default", choices=["shi-default", "shi-example-asymmetry"])
+    v = sub.add_parser("values", formatter_class=fmt, help="write a values file to edit")
+    v.add_argument("--example", default="shi-default", choices=["shi-default", "shi-example-asymmetry"],
+                   help="which example to write")
     v.add_argument("-o", "--output", default="-", help="file to write (default: print)")
 
-    g = sub.add_parser("grade", help="score a submission against an answer folder")
+    g = sub.add_parser("grade", formatter_class=fmt, help="score a submission against an answer folder")
     g.add_argument("answers", help="answer folder")
     g.add_argument("submission", nargs="?", default=None, help="CSV/TSV with columns region, chi_ppm")
     g.add_argument("--chi-map", default=None, help="grade a χ map (NIfTI, ppm, task grid) with the hidden-truth "
                    "checks of qsm_forward.cases.grade_case (left-right differences, focal contrasts, slope)")
-    g.add_argument("--tolerance", type=float, default=0.01, help="absolute part of a contrast's pass threshold (ppm)")
-    g.add_argument("--relative-tolerance", type=float, default=0.35,
+    g.add_argument("--tolerance", type=float, default=CONTRAST_TOLERANCE_PPM,
+                   help="absolute part of a left-right contrast's pass threshold (ppm); applies to CSV and --chi-map grading")
+    g.add_argument("--relative-tolerance", type=float, default=CONTRAST_TOLERANCE_REL,
                    help="relative part: a contrast passes if |error| <= tolerance + this x |true difference|")
     g.add_argument("--json", action="store_true", help="print the full result as JSON")
     return ap
@@ -808,6 +913,11 @@ def _load_nii(path, dtype=np.float32):
 
 
 def main(argv=None):
+    from .checks import run_cli
+    return run_cli("qsm-forward-challenge", _main, argv)
+
+
+def _main(argv=None):
     a = _parser().parse_args(argv)
     if a.cmd == "values":
         text = open(default_values_path(a.example)).read()
@@ -828,18 +938,25 @@ def main(argv=None):
         if os.path.isfile(aug):
             import yaml
             aug = yaml.safe_load(open(aug))
+        elif aug not in cases.PRESETS:
+            raise InputError(f"--augmentations {aug!r} is neither a preset ({', '.join(sorted(cases.PRESETS))}) "
+                             f"nor a file")
+        check_acquisition(TEs=a.TEs, B0=a.B0, what="case")
+        check_shi_paths(a.shi_raw, a.shi_processed)
         cases.make_case(a.out, a.seed, aug, shi_raw=a.shi_raw, shi_processed=a.shi_processed,
-                        give_labels=a.with_labels, acq_TEs=a.TEs, acq_B0=a.B0, workers=a.workers)
+                        give_labels=a.with_labels, acq_TEs=a.TEs, acq_B0=a.B0, workers=a.workers,
+                        overwrite=a.overwrite)
         return 0
     if a.cmd == "grade" and a.chi_map:
         from . import cases
         res = cases.grade_case(a.answers, chi_map=a.chi_map,
-                               submission=read_submission(a.submission) if a.submission else None)
+                               submission=read_submission(a.submission) if a.submission else None,
+                               tolerances={"contrast_abs_ppm": a.tolerance, "contrast_rel": a.relative_tolerance})
         print(json.dumps(res, indent=1) if a.json else cases.format_grade(res))
         return 0
     if a.cmd == "grade":
         if not a.submission:
-            raise SystemExit("give a submission CSV or --chi-map")
+            raise InputError("give a submission CSV or --chi-map")
         res = grade(a.answers, read_submission(a.submission), a.tolerance, a.relative_tolerance)
         if a.json:
             print(json.dumps(res, indent=1))
@@ -855,15 +972,16 @@ def main(argv=None):
             print(f"edited contrasts passed: {res['edited_contrasts_passed']}; all contrasts: {res['all_contrasts_passed']}")
         return 0
 
+    check_acquisition(TEs=a.TEs, B0=a.B0, voxel_size=a.voxel_size, what="make")
     if a.shi_raw or a.shi_processed:
         if not (a.shi_raw and a.shi_processed):
-            raise SystemExit("--shi-raw and --shi-processed go together")
+            raise InputError("--shi-raw and --shi-processed go together")
         s = load_shi_subject(a.shi_raw, a.shi_processed)
     else:
         need = ("chi", "magnitude", "mask", "regions", "region_names", "source_TEs")
         missing = [n for n in need if getattr(a, n) is None]
         if missing:
-            raise SystemExit("give --shi-raw and --shi-processed, or all of: " + ", ".join("--" + n.replace("_", "-") for n in need))
+            raise InputError("give --shi-raw and --shi-processed, or all of: " + ", ".join("--" + n.replace("_", "-") for n in need))
         chi, img = _load_nii(a.chi)
         s = {"chi": chi, "magnitude": _load_nii(a.magnitude)[0], "mask": _load_nii(a.mask)[0] > 0,
              "regions": _load_nii(a.regions, np.int32)[0], "region_names": read_region_names(a.region_names),
@@ -879,7 +997,7 @@ def main(argv=None):
         affine=s["affine"], noise_sigma=a.noise_sigma if a.noise_sigma is not None else s["noise_sigma"],
         acq_voxel_size=a.voxel_size, acq_TEs=a.TEs, acq_B0=a.B0, upsample=a.upsample,
         tissue_labels=s["tissue_labels"], give_labels=a.with_labels, r2star_coupling=not a.no_r2star_coupling, halo_mm=a.halo_mm, workers=a.workers,
-        keep_work=a.keep_work, source=s["source"])
+        keep_work=a.keep_work, source=s["source"], overwrite=True if a.overwrite else None)
     return 0
 
 

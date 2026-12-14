@@ -3,8 +3,7 @@ name: Tests
 on:
   push:
     branches: [ main, develop ]
-  pull_request:
-    branches: [ main ]
+  pull_request:     # every base branch, so stacked PRs are tested too
 
 jobs:
   test:

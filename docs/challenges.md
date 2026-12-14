@@ -36,6 +36,17 @@ Each subject needs:
 Only orientation 1 (`1.mat`) is needed. It is the only orientation that matches the COSMOS map
 without registration.
 
+The easiest way is to let qsm-forward fetch one subject:
+
+```bash
+qsm-forward-challenge download-shi 1 --out shi        # about 330 MB
+```
+
+This writes `shi/raw/subject1/1.mat` and `shi/processed/Subject1/` (the three files above, without
+the `train_data`/`test_data` level), and prints the two paths to use. Every example here uses this
+layout. If you download by hand, put the files in the same places. The raw file and the processed
+folder must be the same subject: `subject2/1.mat` with `Subject1` is refused.
+
 The data are public on OSF and may be reused; cite Shi Y, Feng R, Li Z, Zhuang J, Zhang Y, Wei H.
 Towards in vivo ground truth susceptibility for single-orientation deep learning QSM: A
 multi-orientation gradient-echo MRI dataset. *NeuroImage* 261:119522, 2022
@@ -46,11 +57,15 @@ academic work.
 ## 3. Make a task
 
 ```bash
+qsm-forward-challenge values -o my-values.yaml        # the default edits; see section 4 to change them
 qsm-forward-challenge make \
     --shi-raw shi/raw/subject1/1.mat \
-    --shi-processed shi/processed/train_data/Subject1 \
+    --shi-processed shi/processed/Subject1 \
     --values my-values.yaml --out tasks/s1
 ```
+
+Without `--values`, `make` simulates the head with no edits. If `tasks/s1` already holds an earlier
+run, files this run does not write stay (with a warning); add `--overwrite` to remove them first.
 
 This writes:
 
@@ -165,8 +180,9 @@ qsm-forward-challenge grade tasks/s1/answers submission.csv
 `.tsv`). The grade does not depend on the χ reference:
 
 - **Left-right differences** (`GP_L − GP_R`, …): each passes if its error is within
-  `--tolerance` (default 0.01 ppm) plus `--relative-tolerance` (default 0.35) times the true
-  difference. The relative part allows for the 10-35 % contrast loss of typical QSM pipelines. The edited ones are the ones that matter. A solver that assumes symmetry or copies
+  `--tolerance` (default 0.015 ppm) plus `--relative-tolerance` (default 0.40) times the true
+  difference. These are the same defaults as `grade --chi-map`, calibrated on QSMxT runs (see the
+  hidden-truth section); the flags apply to both. The relative part allows for the 10-35 % contrast loss of typical QSM pipelines. The edited ones are the ones that matter. A solver that assumes symmetry or copies
   literature values gets them wrong. `edited contrasts passed: 1/1` is the headline. A contrast
   with a missing or non-numeric side fails, and `coverage` reports the fraction of regions given.
 - **Region means after removing the overall offset**: the mean over the graded regions is
@@ -184,7 +200,8 @@ For robust results:
   to a random value. A `set` value can land close to the other side's value, and a solver that
   assumes left = right then passes that contrast by luck.
 
-**Example** (Shi subject 1, the asymmetry example file, seed 7, default tolerances):
+**Example** (Shi subject 1, the asymmetry example file, seed 7, graded with the earlier defaults of
+0.01 ppm + 35 %):
 
 | Submission | Edited contrasts passed | All contrasts | Offset-free MAE | r |
 |---|---|---|---|---|
@@ -201,6 +218,10 @@ qsm-forward-challenge case --shi-raw shi/raw/subject1/1.mat --shi-processed shi/
 qsm-forward-challenge grade cases/c001/answers --chi-map solver_chi.nii.gz
 ```
 
+`case` refuses an `--out` folder that already holds a case; add `--overwrite` to replace it. The
+notebook [`notebooks/03-hidden-truth-case.ipynb`](../notebooks/03-hidden-truth-case.ipynb) runs these
+steps from Python, reconstructs the task with QSMxT and grades it.
+
 The `standard` preset shifts one side of 6 of the 11 larger nuclei by 0.04-0.10 ppm, up or down, and adds 4
 small ellipsoids (radius 2.5-4 mm, 0.15-0.40 ppm above or below the tissue around them) in deep white matter, at
 least 15 mm from the brain edge and 6 mm from the nuclei. Both signs of spot get the same R2* increase (iron and
@@ -216,7 +237,7 @@ in the answer folder (`values_used.yaml`, `generation.json`), so a saved run log
 
 `grade --chi-map` measures the regions in the solver's χ map with the answer labels and checks, without
 depending on the χ reference: each edited left-right difference (within 0.015 ppm + 40 % of the true
-difference), each spot's contrast against the tissue 1-3 mm around it (right sign, 0.6-1.4 times the true
+difference; `--tolerance` and `--relative-tolerance` change this), each spot's contrast against the tissue 1-3 mm around it (right sign, 0.6-1.4 times the true
 value) and the slope of the demeaned region means against the truth (0.6-1.25, which catches maps on the
 wrong scale). A missing region fails. QSMxT 12.0.0 with iLSQR, RTS, TV, MEDI or NeXtQSM (defaults
 otherwise; 21 runs on 5 cases from Shi subjects 1, 3 and 6) passed every check: edited left-right errors up to
