@@ -20,7 +20,11 @@ def test_draws_are_seeded_and_signed():
     signs = {np.sign(e["value"]) for s in range(10)
              for e in cases.draw_augmentations(challenge.SHI_ATLAS, "standard", s)["values"]["regions"].values()}
     assert signs == {-1.0, 1.0}
-    assert cases.draw_augmentations(challenge.SHI_ATLAS, "intact", 3) ["values"] is None
+    for s in range(20):        # one side per structure, never the small nuclei
+        edited = list(cases.draw_augmentations(challenge.SHI_ATLAS, "standard", s)["values"]["regions"])
+        bases = [n[:-2] for n in edited]
+        assert len(set(bases)) == len(bases) and set(bases) <= set(cases.DEFAULT_EDIT_STRUCTURES)
+    assert cases.draw_augmentations(challenge.SHI_ATLAS, "intact", 3)["values"] is None
     g = cases.draw_augmentations(challenge.SHI_ATLAS, "standard+scale", 3)["global_scale"]
     assert 0.7 <= g <= 0.85 or 1.2 <= g <= 1.5
 
@@ -43,7 +47,7 @@ def test_case_layout_and_answer_key(case):
     key = json.load(open(os.path.join(case["answer_dir"], "answer_key.json")))
     rows = {r["region"]: r for r in key["regions"]}
     assert rows["focal_01"]["action"] == "focal" and abs(rows["focal_01"]["value"]) == pytest.approx(0.3)
-    assert sum(r["action"] == "offset" for r in rows.values()) == 2
+    assert sum(r["action"] == "offset" for r in rows.values()) == 1      # GP is the only bilateral structure
     used = open(os.path.join(case["answer_dir"], "values_used.yaml")).read()
     assert "global_scale: 1.3" in used and "focal_01" in used
     assert os.path.exists(os.path.join(case["answer_dir"], "grading_spec.json"))

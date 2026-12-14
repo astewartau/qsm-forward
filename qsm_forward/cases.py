@@ -65,6 +65,11 @@ PRESETS = {
     "intact": {"region_offsets": None, "focal_sources": None, "global_scale": None},
 }
 
+# Structures edited by default: the Shi atlas nuclei with at least about 250 voxels per side at
+# 1 mm. Smaller ones (ventral pallidum, subthalamic nucleus, habenula, anterior thalamic nucleus;
+# 30-170 voxels) are measured with errors close to the edit sizes, so they are graded but not edited.
+DEFAULT_EDIT_STRUCTURES = ("PU", "CN", "NAC", "GP", "SN", "RN", "MN", "IML", "LN", "Pul", "DN")
+
 # Tolerances for grade_case. Calibrated on QSMxT runs (see docs/challenges.md, "Hidden-truth
 # cases"); every threshold is reference-free.
 DEFAULT_TOLERANCES = {
@@ -103,11 +108,17 @@ def draw_augmentations(region_names: dict, augmentations, seed: int) -> dict:
     ro = aug.get("region_offsets")
     if ro and ro.get("count", 0) > 0:
         names = sorted(n for n, _ in region_names.values())
-        allowed = ro.get("regions") or names
-        pick = rng.choice(sorted(allowed), size=min(int(ro["count"]), len(allowed)), replace=False)
+        both = lambda b: f"{b}_L" in names and f"{b}_R" in names
+        pool = ro.get("structures") or [b for b in DEFAULT_EDIT_STRUCTURES if both(b)] or None
+        if pool is None:        # another label map: any bilateral structure, or any region
+            pool = sorted({n[:-2] for n in names if n.endswith(("_L", "_R")) and both(n[:-2])}) or names
+        pick = rng.choice(sorted(pool), size=min(int(ro["count"]), len(pool)), replace=False)
         lo, hi = ro["size_ppm"]
         regions = {}
-        for name in sorted(pick):
+        for base in sorted(pick):
+            # one side only, so the left-right difference is the edit (both sides moved the same way
+            # would leave a difference a symmetric guess can pass)
+            name = f"{base}_{'L' if rng.random() < 0.5 else 'R'}" if both(base) else base
             v = float(rng.uniform(lo, hi)) * (1 if rng.random() < 0.5 else -1)
             regions[str(name)] = {"action": "offset", "value": round(v, 5)}
         plan["values"] = {"regions": regions, "path": None}
