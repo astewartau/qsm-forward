@@ -101,6 +101,7 @@ Give `cases/c001/task` to the solver and grade the χ map it returns. Leave out 
 | Strong sources, lesions, calcifications | the script [`examples/invivo_phantoms.py`](qsm_forward/examples/invivo_phantoms.py) | `phantoms.insert_sources` |
 | Challenge task with chosen edits | `qsm-forward-challenge values -o v.yaml`, then `make --values v.yaml` | `challenge.make_challenge(values=...)` |
 | Hidden-truth case with random edits | `qsm-forward-challenge case` | `cases.make_case` |
+| New heads from one subject (warped, tissue values and texture redrawn; on by default in `case`) | `qsm-forward-challenge head ... --out DIR` to look at one; `case --texture marques\|chi`, `case --no-warp` | `heads.generate_head(heads.load_shi_head(...), seed)`; any multi-echo GRE head: `heads.load_nifti_head` |
 | Grade a χ map or region means | `qsm-forward-challenge grade ANSWERS --chi-map MAP` or `grade ANSWERS means.csv` | `cases.grade_case`, `challenge.grade` |
 | Chi-separation phantom | `qsm-forward chi-sep DATA OUT --preset NAME` | `chisep.generate_chisep_bids(DATA, OUT, chisep.preset(NAME))` |
 | Degraded derived inputs of a chi-sep phantom | `qsm-forward degrade OUT` | `degrade.degrade_bids` |
@@ -442,7 +443,11 @@ qsm-forward-challenge grade tasks/s1/answers submission.csv
 ```
 
 `qsm-forward-challenge case` makes hidden-truth cases with random, seeded edits and grades the
-solver's χ map (see the quickstart above). The run log shows progress and the output folders only;
+solver's χ map (see the quickstart above). Each case is built on a new head made from the subject for
+its seed: warped, with redrawn tissue values and a texture that follows the head's own R2* (Marques
+et al. 2021 model) or the subject's COSMOS texture (`--texture chi`); `--no-warp` uses the subject as
+it is. The head generator takes any multi-echo GRE head with a brain mask and a label map
+(`qsm_forward.heads`; docs/challenges.md, "Warped heads"). The run log shows progress and the output folders only;
 the edits and the seed are in the answers folder.
 
 Guide (download, run, edit values, outputs, grading, what could still allow cheating):

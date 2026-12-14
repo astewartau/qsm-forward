@@ -13,6 +13,12 @@ random from the seed instead of written by hand:
 Edited regions also get the R2* change their χ change implies (iron raises both; slope fitted on
 the source subject, see :func:`qsm_forward.challenge.fit_r2star_chi_slope`).
 
+By default (``warp=True``) a case is not built on the source head itself but on a new head made
+from it for this seed (:mod:`qsm_forward.heads`): warped, with redrawn tissue values and a texture
+from the head's own R2* (``texture="marques"``) or from the source χ (``texture="chi"``). The edits
+are applied to that head, after the redraw. The intact twin (same seed) has the same head. The
+warp, the drawn values and the texture coefficients are written to ``answers/head.json``.
+
 None of these can be read off literature values or left-right symmetry, so a solver has to
 reconstruct the data to get them right. :func:`grade_case` grades a χ map (the solver's output on
 the task grid), or region means, against the answer key without depending on the χ reference:
@@ -42,7 +48,7 @@ import nibabel as nib
 import numpy as np
 from scipy import ndimage as ndi
 
-from . import challenge, phantoms
+from . import challenge, heads, phantoms
 from .checks import InputError
 
 # Each entry is drawn per case from the seed. Sizes are absolute (sign drawn separately).
@@ -206,7 +212,9 @@ def new_seed() -> int:
 def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, dict, None] = "standard",
               shi_raw: Optional[str] = None, shi_processed: Optional[str] = None,
               subject: Optional[dict] = None, give_labels: bool = False, cache_subject: bool = False,
-              overwrite: bool = False, **challenge_kwargs) -> dict:
+              overwrite: bool = False, warp: bool = True, texture: str = "marques", labels: Optional[str] = None,
+              label_mapping: Union[str, dict] = "synthseg", source_head: Optional["heads.SourceHead"] = None,
+              head_options: Optional[dict] = None, **challenge_kwargs) -> dict:
     """Make one hidden-truth case in ``out``: ``out/task`` (hand this to the solver) and
     ``out/answers`` (keep it). The source is a Shi et al. 2022 subject (``shi_raw`` +
     ``shi_processed``, see :func:`qsm_forward.challenge.load_shi_subject`) or a ``subject`` dict
@@ -214,6 +222,13 @@ def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, di
     ``region_offsets`` and ``focal_sources``. ``give_labels`` adds the region label map to the task
     (default: magnitude, phase and sidecars only). Other keyword arguments go to
     :func:`qsm_forward.challenge.make_challenge` (e.g. ``acq_TEs``, ``acq_B0``, ``noise_sigma``).
+
+    ``warp`` (default True): build the case on a new head made from the source for this seed
+    (:func:`qsm_forward.heads.generate_head`, with ``texture`` ``"marques"`` or ``"chi"`` and
+    ``head_options`` such as ``ranges``); False uses the source head as it is. ``labels``: a label
+    map of the Shi subject (NIfTI on its grid, e.g. SynthSeg; ``label_mapping`` says what its labels
+    are); without one, white and grey matter come from the GRE (:func:`qsm_forward.heads.gre_classes`).
+    ``source_head`` (a :class:`qsm_forward.heads.SourceHead`) replaces the Shi files.
 
     The same source, augmentations and seed give the same case. A case made with
     ``augmentations="intact"`` and the same seed has the same noise draw: it is the unedited twin.
@@ -226,7 +241,30 @@ def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, di
     challenge._check_outputs(task_dir, answer_dir, bool(overwrite), challenge_kwargs.get("log", print))
     if seed is None:
         seed = new_seed()
-    if subject is None:
+    if texture not in heads.TEXTURES:
+        raise InputError(f"texture {texture!r}: use one of {', '.join(heads.TEXTURES)}")
+    head = None
+    if warp:
+        src = source_head
+        if src is None and subject is not None:
+            lab = None
+            if labels is not None:
+                lab = np.asarray(nib.load(labels).dataobj).astype(np.int32) if isinstance(labels, str) else labels
+            src = heads.SourceHead.from_subject(subject, lab, label_mapping)
+        if src is None:
+            if not (shi_raw and shi_processed):
+                raise ValueError("give shi_raw and shi_processed, subject or source_head")
+            key = ("head", os.path.abspath(shi_raw), os.path.abspath(shi_processed),
+                   None if labels is None else os.path.abspath(labels), str(label_mapping))
+            src = _SUBJECT_CACHE.get(key) or heads.load_shi_head(shi_raw, shi_processed, labels, label_mapping)
+            if cache_subject:
+                _SUBJECT_CACHE[key] = src
+        head = heads.generate_head(src, heads.head_seed(seed), texture=texture, **(head_options or {}))
+        subject = head["subject"]
+        del src
+    elif source_head is not None:
+        subject = source_head.as_subject()
+    elif subject is None:
         if not (shi_raw and shi_processed):
             raise ValueError("give shi_raw and shi_processed, or subject")
         key = (os.path.abspath(shi_raw), os.path.abspath(shi_processed))
@@ -245,11 +283,15 @@ def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, di
     spec = {"what": "hidden-truth QSM case; grade with qsm_forward.cases.grade_case or "
                     "'qsm-forward-challenge grade <answers> --chi-map <map>'",
             "seed": int(seed), "augmentations": plan["augmentations"],
-            "r2star_coupling": res["generation"].get("r2star_coupling"), "tolerances": DEFAULT_TOLERANCES}
+            "r2star_coupling": res["generation"].get("r2star_coupling"), "tolerances": DEFAULT_TOLERANCES,
+            "head": {"warped": True, "texture": texture, "details": "head.json"} if head else {"warped": False}}
     with open(os.path.join(answer_dir, "grading_spec.json"), "w") as fh:
         json.dump(spec, fh, indent=1)
+    if head is not None:
+        with open(os.path.join(answer_dir, "head.json"), "w") as fh:
+            json.dump(head["info"], fh, indent=1)
     return {"task_dir": task_dir, "answer_dir": answer_dir, "seed": int(seed), "plan": plan,
-            "answer_key": res["answer_key"]}
+            "answer_key": res["answer_key"], "head": None if head is None else head["info"]}
 
 
 # ---------------------------------------------------------------------------------------------

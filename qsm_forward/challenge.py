@@ -79,6 +79,10 @@ SHI_ATLAS_TO_PHANTOM = {1: 3, 2: 3, 3: 1, 4: 1, 9: 2, 10: 2, 17: 4, 18: 4, 33: 5
 SHI_TR_S = 0.044
 SHI_FLIP_DEG = 20.0
 
+# R2* rise per ppm of χ across deep grey nuclei at 3 T (median over the 8 Shi subjects, class means;
+# qsm_forward/head_data/texture-model-shi-3T.json), when a subject has too few regions to fit its own
+R2STAR_CHI_SLOPE_DEFAULT = 136.0
+
 ACTIONS = ("keep", "set", "offset", "scale", "reference")
 TASK_SUBJECT = "01"
 
@@ -91,7 +95,7 @@ CONTRAST_TOLERANCE_REL = 0.40
 # What make_challenge writes, so --overwrite removes only these
 _TASK_ENTRIES = (f"sub-{TASK_SUBJECT}", "dataset_description.json", os.path.join("derivatives", "regions"))
 _ANSWER_FILES = ("answer_key.csv", "answer_key.json", "chi.nii.gz", "mask.nii.gz", "regions.nii.gz",
-                 "local_field.nii.gz", "regions.tsv", "values_used.yaml", "generation.json", "grading_spec.json")
+                 "local_field.nii.gz", "regions.tsv", "values_used.yaml", "generation.json", "grading_spec.json", "head.json")
 
 
 def clear_outputs(task_dir: str, answer_dir: str) -> None:
@@ -188,7 +192,7 @@ def check_shi_paths(raw_mat: str, processed_dir: str) -> None:
                          f"({processed_dir}); give the same subject's files")
 
 
-def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> dict:
+def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1, with_phase: bool = False) -> dict:
     """Read one Shi et al. 2022 subject as downloaded from OSF.
 
     ``raw_mat``: the raw file of head orientation 1 (OSF y6rc3, ``subjectN/1.mat``, MATLAB v7.3:
@@ -199,6 +203,8 @@ def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> 
     The processed maps are on orientation 1's grid; the raw orientation-1 data are the same grid
     after transposing to (210, 224, 160) and flipping axis 1, with the opposite phase sign (checked
     on all 8 subjects). Only orientation 1 pairs with COSMOS without registration.
+    ``with_phase`` also returns ``phase`` (radians, echoes last, sign as in the raw file), which
+    :mod:`qsm_forward.heads` uses for field gradients.
     """
     try:
         import h5py
@@ -215,12 +221,16 @@ def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> 
         TEs = np.array(f["TE"]).ravel().astype(float)
         B0 = float(np.array(f["B0"]).ravel()[0])
         d = f["data"]
-        mags = []
+        mags, phases = [], []
         for i in range(d.shape[0]):
             e = d[i]
             z = np.flip(np.transpose(e["real"] + 1j * e["imag"], (2, 1, 0)), 1)
             mags.append(np.abs(z).astype(np.float32))
+            if with_phase:
+                phases.append(np.angle(z).astype(np.float32))
+            del z
     mag = np.stack(mags, -1)
+    del mags
     if mag.shape[:3] != chi.shape:
         raise ValueError(f"raw data {mag.shape[:3]} and COSMOS {chi.shape} grids differ: wrong subject or orientation?")
     regions = np.where(mask, atlas, 0).astype(np.int32)
@@ -229,15 +239,18 @@ def load_shi_subject(raw_mat: str, processed_dir: str, orientation: int = 1) -> 
     tissue = np.zeros(chi.shape, np.int16)
     for k, lab in SHI_ATLAS_TO_PHANTOM.items():
         tissue[regions == k] = lab
-    return {"chi": chi, "magnitude": mag, "mask": mask, "regions": regions,
-            "region_names": {k: v for k, v in SHI_ATLAS.items()}, "TEs": TEs.tolist(), "B0": B0,
-            "B0_dir": [0.0, 0.0, 1.0], "TR": SHI_TR_S, "flip_angle": SHI_FLIP_DEG,
-            "voxel_size": [float(v) for v in cos_img.header.get_zooms()[:3]],
-            "affine": _shi_affine(chi.shape, regions), "noise_sigma": sigma, "tissue_labels": tissue,
-            "source": {"dataset": "Shi et al. 2022, NeuroImage 261:119522 (doi:10.1016/j.neuroimage.2022.119522)",
-                       "raw": os.path.abspath(raw_mat), "processed": os.path.abspath(processed_dir),
-                       "chi": "cosmos1 (COSMOS, orientation-1 frame)", "magnitude": "raw orientation 1",
-                       "regions": "atlas_modified_1 (Shi χ atlas)"}}
+    out = {"chi": chi, "magnitude": mag, "mask": mask, "regions": regions,
+          "region_names": {k: v for k, v in SHI_ATLAS.items()}, "TEs": TEs.tolist(), "B0": B0,
+          "B0_dir": [0.0, 0.0, 1.0], "TR": SHI_TR_S, "flip_angle": SHI_FLIP_DEG,
+          "voxel_size": [float(v) for v in cos_img.header.get_zooms()[:3]],
+          "affine": _shi_affine(chi.shape, regions), "noise_sigma": sigma, "tissue_labels": tissue,
+          "source": {"dataset": "Shi et al. 2022, NeuroImage 261:119522 (doi:10.1016/j.neuroimage.2022.119522)",
+                     "raw": os.path.abspath(raw_mat), "processed": os.path.abspath(processed_dir),
+                     "chi": "cosmos1 (COSMOS, orientation-1 frame)", "magnitude": "raw orientation 1",
+                     "regions": "atlas_modified_1 (Shi χ atlas)"}}
+    if with_phase:
+        out["phase"] = np.stack(phases, -1)
+    return out
 
 
 def read_region_names(path: str) -> dict:
@@ -537,7 +550,12 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     # 2a. R2* follows the χ edits (iron raises both), with a slope fitted on this subject
     coupling = None
     if r2star_coupling and resolved:
-        coupling = fit_r2star_chi_slope(ph.R2star, chi_before, reg_ext, ph.mask)
+        try:
+            coupling = fit_r2star_chi_slope(ph.R2star, chi_before, reg_ext, ph.mask)
+        except ValueError:      # too few regions with enough voxels (small or heavily warped heads)
+            coupling = {"slope_per_ppm": R2STAR_CHI_SLOPE_DEFAULT, "fit": "default: too few regions to fit "
+                        "(median nuclei slope of the 8 Shi subjects at 3 T, scaled with B0)"}
+            coupling["slope_per_ppm"] = round(R2STAR_CHI_SLOPE_DEFAULT * float(B0) / 3.0, 3)
         sim_B0 = float(acq_B0 or B0)
         coupling.update(source_B0=float(B0), simulated_B0=sim_B0,
                         slope_applied_per_ppm=round(coupling["slope_per_ppm"] * sim_B0 / float(B0), 3))
@@ -826,7 +844,7 @@ def _parser():
     ap = argparse.ArgumentParser(prog="qsm-forward-challenge", formatter_class=fmt, description="QSM challenge "
                                  "datasets with edited regional susceptibility (see docs/challenges.md).")
     ap.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
-    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{make,case,download-shi,values,grade}")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{make,case,head,download-shi,values,grade}")
 
     m = sub.add_parser("make", formatter_class=fmt, help="build a task folder and an answer folder "
                        "(without --values: a plain simulation of the source, no edits)")
@@ -883,6 +901,22 @@ def _parser():
     c.add_argument("--workers", type=int, default=2, help="FFT threads")
     c.add_argument("--overwrite", action="store_true", help="replace a case already in --out (without it, a "
                    "non-empty task or answers folder is an error)")
+    _head_args(c)
+    c.add_argument("--warp", action=argparse.BooleanOptionalAction, default=True,
+                   help="build the case on a new head made from the subject for this seed (warped, tissue values "
+                   "and texture redrawn; qsm_forward.heads). --no-warp uses the subject's own head and COSMOS χ")
+
+    h = sub.add_parser("head", formatter_class=fmt, help="make one warped head from a Shi subject and write its "
+                       "maps (χ, mask, classes, regions, R2*, trust) to look at; 'case' makes and simulates one itself")
+    h.add_argument("--shi-raw", required=True, help="raw orientation-1 file of one subject, e.g. shi/raw/subject1/1.mat")
+    h.add_argument("--shi-processed", required=True, help="the same subject's processed folder, e.g. shi/processed/Subject1")
+    h.add_argument("--out", required=True, help="output folder")
+    h.add_argument("--seed", type=int, default=None, help="seeds the warp, values and texture. Default: random")
+    _head_args(h)
+    h.add_argument("--warp", action=argparse.BooleanOptionalAction, default=True,
+                   help="warp the head (--no-warp: same geometry, values and texture redrawn)")
+    h.add_argument("--save-magnitude", action="store_true", help="also write the warped magnitude echoes")
+    h.add_argument("--overwrite", action="store_true", help="write into a folder that already holds files")
 
     dl = sub.add_parser("download-shi", formatter_class=fmt,
                         help="download one Shi et al. 2022 subject from OSF (about 330 MB)")
@@ -907,9 +941,26 @@ def _parser():
     return ap
 
 
+def _head_args(p):
+    p.add_argument("--texture", default="marques", choices=["marques", "chi"],
+                   help="texture inside each tissue class: 'marques' follows the head's own R2* (Marques et al. "
+                   "2021 model, coefficients fitted on the Shi subjects); 'chi' uses the subject's COSMOS χ")
+    p.add_argument("--labels", default=None, help="label map of the subject on its grid (NIfTI), e.g. SynthSeg of the "
+                   "first echo; default: white and grey matter from the GRE itself (cruder)")
+    p.add_argument("--label-mapping", default="synthseg", help="what the --labels values are: 'synthseg' "
+                   "(FreeSurfer aseg ids) or a YAML/JSON file of label: class")
+
+
 def _load_nii(path, dtype=np.float32):
     img = nib.load(path)
     return np.asarray(img.dataobj).astype(dtype), img
+
+
+def _check_head_args(a):
+    if a.labels is not None and not os.path.isfile(a.labels):
+        raise InputError(f"--labels {a.labels}: no such file")
+    from .heads import load_label_mapping
+    load_label_mapping(a.label_mapping)
 
 
 def main(argv=None):
@@ -943,9 +994,25 @@ def _main(argv=None):
                              f"nor a file")
         check_acquisition(TEs=a.TEs, B0=a.B0, what="case")
         check_shi_paths(a.shi_raw, a.shi_processed)
+        _check_head_args(a)
         cases.make_case(a.out, a.seed, aug, shi_raw=a.shi_raw, shi_processed=a.shi_processed,
                         give_labels=a.with_labels, acq_TEs=a.TEs, acq_B0=a.B0, workers=a.workers,
-                        overwrite=a.overwrite)
+                        overwrite=a.overwrite, warp=a.warp, texture=a.texture, labels=a.labels,
+                        label_mapping=a.label_mapping)
+        return 0
+    if a.cmd == "head":
+        from . import heads
+        check_shi_paths(a.shi_raw, a.shi_processed)
+        _check_head_args(a)
+        if nonempty(a.out) and not a.overwrite:
+            raise InputError(f"{a.out} already holds files. Choose another folder, or use --overwrite.")
+        seed = a.seed if a.seed is not None else int(np.random.SeedSequence().entropy % (2 ** 63))
+        print("loading the subject")
+        src = heads.load_shi_head(a.shi_raw, a.shi_processed, a.labels, a.label_mapping)
+        print("making the head")
+        head = heads.generate_head(src, seed, texture=a.texture, warp=a.warp)
+        heads.save_head(head, a.out, save_magnitude=a.save_magnitude)
+        print(f"head written to {a.out} (draws in head.json)")
         return 0
     if a.cmd == "grade" and a.chi_map:
         from . import cases
