@@ -1,0 +1,276 @@
+{
+ "name": "shi-2022-cosmos-3T",
+ "B0": 3.0,
+ "n_sources": 8,
+ "classes": {
+  "wm": {
+   "b_ppm_per_r2star": 0.001514,
+   "b_range": [
+    0.000652,
+    0.002039
+   ],
+   "pearson_r_median": 0.2256,
+   "r_squared_median": 0.0505,
+   "n_sources": 8,
+   "voxels_per_source_median": 267102
+  },
+  "cortex": {
+   "b_ppm_per_r2star": 0.001264,
+   "b_range": [
+    0.000966,
+    0.00163
+   ],
+   "pearson_r_median": 0.3242,
+   "r_squared_median": 0.1046,
+   "n_sources": 8,
+   "voxels_per_source_median": 212257
+  },
+  "csf": {
+   "b_ppm_per_r2star": 0.000648,
+   "b_range": [
+    -0.00012,
+    0.000993
+   ],
+   "pearson_r_median": 0.2233,
+   "r_squared_median": 0.0466,
+   "n_sources": 8,
+   "voxels_per_source_median": 10376
+  },
+  "cb_wm": {
+   "b_ppm_per_r2star": 0.001489,
+   "b_range": [
+    0.000628,
+    0.002368
+   ],
+   "pearson_r_median": 0.3365,
+   "r_squared_median": 0.1141,
+   "n_sources": 8,
+   "voxels_per_source_median": 14656
+  },
+  "cb_gm": {
+   "b_ppm_per_r2star": 0.000864,
+   "b_range": [
+    0.00049,
+    0.001398
+   ],
+   "pearson_r_median": 0.2742,
+   "r_squared_median": 0.0743,
+   "n_sources": 8,
+   "voxels_per_source_median": 54364
+  },
+  "brainstem": {
+   "b_ppm_per_r2star": -6.8e-05,
+   "b_range": [
+    -0.00034,
+    0.00035
+   ],
+   "pearson_r_median": 0.0382,
+   "r_squared_median": -0.0001,
+   "n_sources": 8,
+   "voxels_per_source_median": 12901
+  },
+  "hippo_amyg": {
+   "b_ppm_per_r2star": 0.001169,
+   "b_range": [
+    0.000575,
+    0.002002
+   ],
+   "pearson_r_median": 0.2945,
+   "r_squared_median": 0.0867,
+   "n_sources": 8,
+   "voxels_per_source_median": 4434
+  },
+  "ventral_dc": {
+   "b_ppm_per_r2star": 0.001847,
+   "b_range": [
+    0.000579,
+    0.002812
+   ],
+   "pearson_r_median": 0.3432,
+   "r_squared_median": 0.1081,
+   "n_sources": 8,
+   "voxels_per_source_median": 1724
+  },
+  "thalamus": {
+   "b_ppm_per_r2star": 0.001937,
+   "b_range": [
+    0.001106,
+    0.004445
+   ],
+   "pearson_r_median": 0.31,
+   "r_squared_median": 0.0928,
+   "n_sources": 8,
+   "voxels_per_source_median": 12163
+  },
+  "caudate": {
+   "b_ppm_per_r2star": 0.001463,
+   "b_range": [
+    -0.000248,
+    0.002356
+   ],
+   "pearson_r_median": 0.4571,
+   "r_squared_median": 0.2036,
+   "n_sources": 8,
+   "voxels_per_source_median": 4085
+  },
+  "putamen": {
+   "b_ppm_per_r2star": 0.002329,
+   "b_range": [
+    0.001492,
+    0.003316
+   ],
+   "pearson_r_median": 0.432,
+   "r_squared_median": 0.184,
+   "n_sources": 8,
+   "voxels_per_source_median": 5855
+  },
+  "pallidum": {
+   "b_ppm_per_r2star": 0.003487,
+   "b_range": [
+    0.002542,
+    0.005056
+   ],
+   "pearson_r_median": 0.6281,
+   "r_squared_median": 0.3934,
+   "n_sources": 8,
+   "voxels_per_source_median": 2258
+  },
+  "red_nucleus": {
+   "b_ppm_per_r2star": 0.000367,
+   "b_range": [
+    -0.000251,
+    0.001743
+   ],
+   "pearson_r_median": 0.2041,
+   "r_squared_median": 0.0167,
+   "n_sources": 7,
+   "voxels_per_source_median": 262
+  },
+  "sn_stn": {
+   "b_ppm_per_r2star": 0.003801,
+   "b_range": [
+    0.000711,
+    0.006446
+   ],
+   "pearson_r_median": 0.5387,
+   "r_squared_median": 0.2832,
+   "n_sources": 7,
+   "voxels_per_source_median": 318
+  },
+  "dentate": {
+   "b_ppm_per_r2star": 0.004232,
+   "b_range": [
+    0.003299,
+    0.005113
+   ],
+   "pearson_r_median": 0.5736,
+   "r_squared_median": 0.3287,
+   "n_sources": 8,
+   "voxels_per_source_median": 786
+  },
+  "unsegmented": {
+   "b_ppm_per_r2star": 0.001097,
+   "b_range": [
+    0.000842,
+    0.0013
+   ],
+   "pearson_r_median": 0.4929,
+   "r_squared_median": 0.2364,
+   "n_sources": 8,
+   "voxels_per_source_median": 23962
+  }
+ },
+ "offsets_from_wm_ppm": {
+  "wm": {
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.0
+  },
+  "cortex": {
+   "median": 0.00477,
+   "min": 0.00283,
+   "max": 0.00969
+  },
+  "csf": {
+   "median": 0.01928,
+   "min": 0.01339,
+   "max": 0.02816
+  },
+  "cb_wm": {
+   "median": -0.00563,
+   "min": -0.00722,
+   "max": -0.00157
+  },
+  "cb_gm": {
+   "median": -0.00613,
+   "min": -0.00774,
+   "max": -0.00219
+  },
+  "brainstem": {
+   "median": -0.01298,
+   "min": -0.01597,
+   "max": -0.01102
+  },
+  "hippo_amyg": {
+   "median": -0.00279,
+   "min": -0.00522,
+   "max": 0.00192
+  },
+  "ventral_dc": {
+   "median": -0.00669,
+   "min": -0.01112,
+   "max": -0.00309
+  },
+  "thalamus": {
+   "median": 0.00488,
+   "min": -0.0015,
+   "max": 0.00784
+  },
+  "accumbens": {
+   "median": -0.00131,
+   "min": -0.0136,
+   "max": 0.00157
+  },
+  "caudate": {
+   "median": 0.03844,
+   "min": 0.03267,
+   "max": 0.05354
+  },
+  "putamen": {
+   "median": 0.04153,
+   "min": 0.02684,
+   "max": 0.05412
+  },
+  "pallidum": {
+   "median": 0.12631,
+   "min": 0.10786,
+   "max": 0.14607
+  },
+  "red_nucleus": {
+   "median": 0.07306,
+   "min": 0.04466,
+   "max": 0.08403
+  },
+  "sn_stn": {
+   "median": 0.11227,
+   "min": 0.10029,
+   "max": 0.13324
+  },
+  "dentate": {
+   "median": 0.07581,
+   "min": 0.04327,
+   "max": 0.09981
+  },
+  "unsegmented": {
+   "median": 0.01015,
+   "min": 0.00751,
+   "max": 0.01208
+  }
+ },
+ "nuclei_r2star_chi_slope_per_ppm": 136.23,
+ "nuclei_r2star_chi_slope_range": [
+  118.31,
+  155.45
+ ],
+ "description": "Fitted on the 8 Shi et al. 2022 subjects (NeuroImage 261:119522): COSMOS \u03c7 (orientation-1 frame) against R2* from each subject's orientation-1 magnitude (log-linear fit), within tissue classes from SynthSeg (first echo) with the Shi atlas nuclei on top; Huber regression on voxels >= 1 mm inside the class with trust >= 0.9 (qsm_forward.heads.fit_source_texture / pool_texture_fits). No R1 coefficients (no R1 in the data)."
+}

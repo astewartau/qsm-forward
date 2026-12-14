@@ -84,6 +84,19 @@ def _truth_strings(answer_dir, seed):
     out |= set(used["regions"]) | set(used.get("focal") or {})
     if used.get("r2star_per_ppm") is not None:
         out.add(f"{used['r2star_per_ppm']:.1f}")
+    hp = os.path.join(answer_dir, "head.json")
+    if os.path.exists(hp):          # the warped head: warp, drawn class values, texture coefficients
+        head = json.load(open(hp))
+        w = head["warp_params"]
+        nums = w["rotation_deg"] + w["scale"] + w["shear"] + [w["elastic_sd_mm"]]
+        nums += list(head["class_offsets_from_wm_ppm"].values()) + [head["texture_params"]["amp"]]
+        nums += list(head["value_draws"]["group_factor"].values()) + [head["value_draws"]["global_contrast"]]
+        nums += list(head["texture_params"].get("b_ppm_per_r2star", {}).values())
+        for v in nums:
+            if abs(v) > 1e-3 and abs(abs(v) - 1) > 1e-3:      # 4-5 decimals: 3 would match echo times
+                for fmt in ("{:.4f}", "{:.5f}"):
+                    out.add(fmt.format(abs(v)))
+        out.add(str(head["seed"]))
     return out
 
 
@@ -100,6 +113,7 @@ def test_case_output_does_not_reveal_the_truth(tmp_path, capfd):
                         source_region_gap_mm=1.5)          # default log: print
     printed = "".join(capfd.readouterr())
     assert c["task_dir"] in printed and c["answer_dir"] in printed
+    assert c["head"] and os.path.exists(os.path.join(c["answer_dir"], "head.json"))   # warped by default
     secrets_ = _truth_strings(c["answer_dir"], c["seed"])
     assert secrets_ and not [t for t in secrets_ if t in printed]
     for root, _, fs in os.walk(c["task_dir"]):

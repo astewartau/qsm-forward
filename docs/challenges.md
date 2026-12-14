@@ -247,6 +247,168 @@ map, the reference values and maps on the wrong scale or sign passed at most 3 o
 QSMxT needs evenly spaced echoes, which the Shi protocol does not have: use `--TEs` with even spacing to
 make cases MEDI can run on.
 
+## Warped heads (on by default for cases)
+
+Eight public heads are few: after some cases a solver could know each head's anatomy and region
+values, or recognise the subject and download its COSMOS map. So `case` does not simulate the Shi
+subject itself. For every seed it makes a new head from it (`qsm_forward.heads`), then applies the
+edits to that head:
+
+1. **Warp.** A random affine (rotation up to ±6° about each axis, scale 0.92-1.08 and shear up to
+   ±0.03 per axis) and a smooth elastic displacement (control points every 24 mm, SD 0-2.5 mm) move
+   every map of the subject together: magnitude echoes, R2*, brain mask, tissue classes, atlas
+   regions and COSMOS χ. Draws that fold the anatomy (Jacobian below 0.5) or push the brain to the
+   edge of the field of view are drawn again.
+2. **Tissue values.** Each tissue class (white matter, cortex, CSF, cerebellar white and grey
+   matter, brainstem, hippocampus and amygdala, ventral diencephalon, thalamus, accumbens, caudate,
+   putamen, pallidum, red nucleus, substantia nigra and subthalamic nucleus, dentate) gets a new
+   mean χ: its offset from white matter in the subject's COSMOS map, times a global contrast factor
+   (0.7-1.4), a factor per group (grey matter 0.5-2.0, deep grey nuclei 0.5-1.8 plus 0.8-1.25 per
+   nucleus, CSF 0.5-1.5) and a jitter per class (0.85-1.18), plus a shift of about 0.002 ppm.
+   Class edges are blended over half a voxel (partial volume).
+3. **Texture** inside each class, one of two:
+   - `--texture marques` (default): χ follows the head's own R2*, χ = χ_class + b_class (R2* −
+     median R2*_class), the model of the QSM challenge 2.0 head phantom (Marques et al. 2021). b
+     was fitted per class on the 8 Shi subjects (below). Near the sinuses and ear canals R2* is
+     raised by the field gradient across the voxel rather than by tissue, so the R2* term is turned
+     down there (see the trust weight below).
+   - `--texture chi`: the subject's own COSMOS texture (COSMOS minus its blended class means, warped
+     with the head), with vessels (residuals above 4 robust SDs outside the nuclei) scaled
+     separately (0.5-1.5) from the rest (0.7-1.3).
+4. **R2*.** The deep grey nuclei whose χ changed get ΔR2* = slope × Δχ in the magnitude, with the
+   slope of R2* against χ across the subject's nuclei.
+
+Every draw (warp, class values, texture factors and coefficients) is in `answers/head.json`, and
+none of it is printed. The unedited twin (`--augmentations intact`, same seed) has the same head.
+`--no-warp` simulates the subject's own head and COSMOS χ, as before. To look at heads without
+simulating them:
+
+```bash
+qsm-forward-challenge head --shi-raw shi/raw/subject1/1.mat --shi-processed shi/processed/Subject1 \
+    --seed 1 --out heads/s1-1          # chi, mask, classes, regions, r2star, trust (NIfTI) + head.json
+```
+
+The notebook [`notebooks/04-warped-heads.ipynb`](../notebooks/04-warped-heads.ipynb) makes heads
+with both textures and shows them next to the subject.
+
+### Tissue classes: labels
+
+The classes come from a label map. The Shi download has none apart from the χ atlas nuclei, so
+without `--labels` white matter, cortex and CSF are split from the GRE itself (`heads.gre_classes`:
+CSF is dark on the first echo or has R2* under 6 s⁻¹; the rest is split by brightness and R2*).
+Against SynthSeg this gets 92-95 % of white matter, 57-65 % of cortex and 60-84 % of CSF voxels
+right on the 8 subjects. A SynthSeg map of the first echo is better: run it once per subject
+(`mri_synthseg --i echo1.nii.gz --o synthseg.nii.gz`, FreeSurfer 7.3 or later; resample the output
+to the Shi grid) and give it with `--labels synthseg.nii.gz`. The Shi atlas nuclei are laid on top.
+Other label maps work with `--label-mapping map.yaml`, a file of `label: class` lines (class names
+as above: `wm`, `cortex`, `csf`, `cb_wm`, `cb_gm`, `brainstem`, `hippo_amyg`, `ventral_dc`,
+`thalamus`, `accumbens`, `caudate`, `putamen`, `pallidum`, `red_nucleus`, `sn_stn`, `dentate`;
+`null` leaves a label out).
+
+### The R2* trust weight
+
+A field gradient G across a voxel of width Δ makes the signal fall as sinc(φ/2), φ = 2π γ̄ B0 G Δ
+TE (Yablonskiy 1998), which a mono-exponential fit reads as extra R2*. The gradient is measured
+from the subject's own phase (the difference of the first two echoes, so no unwrapping), the extra
+R2* at the last echo is estimated per axis, and the R2* term of the texture falls from full weight
+at no bias to zero at 4 s⁻¹ (at 3 T; scaled with B0). On the Shi subjects this turns the R2* term
+down in 6-8 % of the brain, near the sinuses, ear canals and the base of the brain.
+
+### Texture coefficients
+
+Fitted on the 8 Shi subjects (`heads.fit_source_texture`, pooled with `heads.pool_texture_fits`;
+shipped as `qsm_forward/head_data/texture-model-shi-3T.json`): within each class, COSMOS χ against
+R2* from the subject's own magnitude, Huber regression, on voxels at least 1 mm inside the class
+where the trust weight is at least 0.9. The table gives the median over subjects (the range in
+brackets) and the median fit quality.
+
+| Class | b (ppm per s⁻¹) | Range over subjects | Median r | Median R² | Offset from WM (ppm): median (range) |
+|---|---|---|---|---|---|
+| white matter | 0.0015 | 0.0007 to 0.0020 | 0.23 | 0.05 | 0 |
+| cortex | 0.0013 | 0.0010 to 0.0016 | 0.32 | 0.10 | +0.005 (+0.003 to +0.010) |
+| CSF | 0.0006 | -0.0001 to 0.0010 | 0.22 | 0.05 | +0.019 (+0.013 to +0.028) |
+| cerebellar white matter | 0.0015 | 0.0006 to 0.0024 | 0.34 | 0.11 | -0.006 (-0.007 to -0.002) |
+| cerebellar grey matter | 0.0009 | 0.0005 to 0.0014 | 0.27 | 0.07 | -0.006 (-0.008 to -0.002) |
+| brainstem | -0.0001 | -0.0003 to 0.0003 | 0.04 | 0.00 | -0.013 (-0.016 to -0.011) |
+| hippocampus, amygdala | 0.0012 | 0.0006 to 0.0020 | 0.29 | 0.09 | -0.003 (-0.005 to +0.002) |
+| ventral diencephalon | 0.0018 | 0.0006 to 0.0028 | 0.34 | 0.11 | -0.007 (-0.011 to -0.003) |
+| thalamus | 0.0019 | 0.0011 to 0.0044 | 0.31 | 0.09 | +0.005 (-0.002 to +0.008) |
+| caudate | 0.0015 | -0.0002 to 0.0024 | 0.46 | 0.20 | +0.038 (+0.033 to +0.054) |
+| putamen | 0.0023 | 0.0015 to 0.0033 | 0.43 | 0.18 | +0.042 (+0.027 to +0.054) |
+| pallidum | 0.0035 | 0.0025 to 0.0051 | 0.63 | 0.39 | +0.126 (+0.108 to +0.146) |
+| red nucleus | 0.0004 | -0.0003 to 0.0017 | 0.20 | 0.02 | +0.073 (+0.045 to +0.084) |
+| substantia nigra, subthalamic nucleus | 0.0038 | 0.0007 to 0.0064 | 0.54 | 0.28 | +0.112 (+0.100 to +0.133) |
+| dentate | 0.0042 | 0.0033 to 0.0051 | 0.57 | 0.33 | +0.076 (+0.043 to +0.100) |
+| brain without a class | 0.0011 | 0.0008 to 0.0013 | 0.49 | 0.24 | +0.010 (+0.008 to +0.012) |
+
+The coefficients refer to 3 T; at another field b is divided by B0/3 T, since R2* grows about
+linearly with B0 and χ does not. The class offsets are used as centres when a source head has no χ map.
+
+R2* explains a modest part of the within-class χ variation (R² 0.05-0.4): COSMOS also holds
+noise, vessels that are not in the R2* map, and texture R2* does not see. The red nucleus and
+brainstem fits are flat. The slope of R2* against χ across the nuclei (used for the ΔR2* above when
+the subject has no χ map) is 136 s⁻¹ per ppm at 3 T (118-155 over the subjects).
+
+The same functions fit a model on any other data with χ and R2* (and R1, which adds an R1 term):
+
+```python
+from qsm_forward import heads
+fits = [heads.fit_source_texture(heads.load_nifti_head(...)) for ...]
+model = heads.pool_texture_fits(fits, "my-model")      # then generate_head(..., texture_model=model)
+```
+
+### Other source heads
+
+Any multi-echo GRE head can be a source, with or without a χ map:
+
+```python
+from qsm_forward import cases, heads
+src = heads.load_nifti_head("mag4d.nii.gz", TEs=[0.0045, 0.0105, 0.0165, 0.0225, 0.0285], B0=3,
+                            mask="brain_mask.nii.gz", labels="synthseg.nii.gz", phase="phase4d.nii.gz")
+cases.make_case("cases/c001", source_head=src)              # marques texture; edits on SynthSeg regions
+```
+
+| Input | Needed? | What it is used for |
+|---|---|---|
+| multi-echo magnitude (≥ 2 echoes) and echo times, B0 | required | R2* for the texture, the head model outside the brain, M0 |
+| brain mask | required | where the truth is defined |
+| label map + mapping (SynthSeg built in) | required (Shi: optional, falls back to `gre_classes`) | tissue classes; with SynthSeg also the regions cases edit and grade (caudate, putamen, pallidum, thalamus, accumbens, hippocampus, amygdala; left and right) |
+| multi-echo phase, or an unwrapped total field map (ppm) | strongly advised | the trust weight; without it the R2* raised near the sinuses becomes χ texture there |
+| R1 map (s⁻¹) | optional | an R1 term, when the texture model has R1 coefficients (fit one with `fit_source_texture` on data with χ, R2* and R1; the shipped model has none) |
+| χ map (ppm) | optional | class offsets from the head itself (without it: the Shi medians), `--texture chi`, and fitting texture coefficients |
+| region map with names | optional | regions to edit and grade, other than the SynthSeg ones |
+
+Example: the MIRROR multi-echo GRE scans (OpenNeuro ds008825, CC0; 25 heads, 3 T, 5 echoes, 1 mm)
+have magnitude and phase but no χ map. Run SynthSeg on the first echo and a brain extraction
+(e.g. HD-BET), resample both to the GRE grid, and load each head with `load_nifti_head` (the phase
+in radians, or `phase_scale=np.pi / 4096` for Siemens integers). Cases from these heads use the
+`marques` texture and the Shi class offsets as centres; `--texture chi` needs a χ map.
+
+### Caveats
+
+- **The `marques` texture has a style.** All heads made this way share one generator, one set of
+  coefficients and one blending. In a QSM quality-control pilot (qsm-qc, 30 Nov 2026), a model
+  trained on truths built with the challenge 2.0 recipe on 25 GRE heads learned that recipe: it
+  did much better on the challenge 2.0 head and no better on real COSMOS heads from another lab.
+  A benchmark of only `marques` heads tests a narrow kind of texture. Include `--texture chi` cases
+  (in vivo texture), and some `--no-warp` cases.
+- **White matter R2* depends on fibre orientation to B0;** χ much less so in COSMOS, which averages
+  orientations. The linear model carries that orientation pattern from R2* into χ, and the fit
+  cannot separate it.
+- The head keeps the subject's field of view and voxel grid; the warp moves it within the grid.
+  Anatomy outside the brain (skull, sinuses) is warped from the subject's magnitude, so the
+  background field comes from a warped real head.
+- `gre_classes` without a label map is coarse (cortex and white matter mix where their R2* and
+  brightness overlap). The class values then blend across the true boundaries.
+- Veins in `marques` heads are as visible as R2* makes them: they are weaker than in COSMOS, where
+  they stand out more.
+
+The tolerances of `grade` were checked again on warped heads: three cases (Shi subjects 1 and 6 with
+the `marques` texture, subject 3 with `chi`), each reconstructed with QSMxT 12.0.0 iLSQR and RTS
+(defaults otherwise), plus the iLSQR run of notebook 03. All 7 runs passed all 11 checks: slopes
+0.75-0.91, focal ratios 0.85-1.03, edited left-right errors up to 0.036 ppm, at most 87 % of the
+allowed error. The tolerances are unchanged.
+
 ## What could still let a solver cheat
 
 | Risk | What the generator does | What is left |
@@ -256,7 +418,7 @@ make cases MEDI can run on.
 | A fixed edit pattern learnt across tasks | `{uniform: …}` values change with the seed | Vary the regions edited across tasks |
 | The run log | `case` and `make` print progress and the output folders only, never the edits, signs or seed | |
 | The seed | The default seed is a random 128 bits, written to the answers only | A short seed you choose can be found from the noise in the task images; keep it secret |
-| The source data are public: a solver could recognise the Shi subject (the task magnitude matches the public raw magnitude closely), download its COSMOS map and read off the unedited values | Edited regions differ from the public map by a seed-dependent amount, so the public map fails the graded checks | A solver with internet access, this simulator and the public data could simulate the unedited head and fit the ~30 region offsets to the phase difference, a small linear fit that needs no QSM. **Run solvers without internet access**, and keep the answers out of their reach |
+| The source data are public: a solver could recognise the Shi subject, download its COSMOS map and read off the unedited values | Cases are built on warped heads (default): new geometry, class values and texture per seed, so the public maps neither align with the task nor give its values. With `--no-warp`, the task magnitude matches the public raw magnitude closely; edited regions still differ from the public map by a seed-dependent amount | With `--no-warp`, a solver with internet access, this simulator and the public data could simulate the unedited head and fit the region offsets to the phase difference. Warped heads make that a registration and many-parameter problem, not a small linear fit. **Run solvers without internet access**, and keep the answers out of their reach |
 | Magnitude or R2* gives away χ changes | Edited nuclei get the R2* change their χ change implies, with a slope fitted on the subject | The fitted slope is one number for all nuclei, so an expert comparing R2* and χ nucleus by nucleus could notice small inconsistencies |
 | The region label file reveals the edited regions | Not in the task by default; with `--with-labels` it lists every region, edited or not | — |
 
