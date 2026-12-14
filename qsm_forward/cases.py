@@ -8,8 +8,10 @@ random from the seed instead of written by hand:
 - ``focal_sources``: ``count`` small ellipsoids of random sign placed in deep tissue, away from
   the brain edge and from the atlas regions, as an iron deposit (positive) or a calcification
   (negative) would be. The magnitude gets the same R2* increase for either sign and no proton
-  density change, so it shows where a source is but not its sign;
-- ``global_scale``: the brain's χ multiplied by a random factor.
+  density change, so it shows where a source is but not its sign.
+
+Edited regions also get the R2* change their χ change implies (iron raises both; slope fitted on
+the source subject, see :func:`qsm_forward.challenge.fit_r2star_chi_slope`).
 
 None of these can be read off literature values or left-right symmetry, so a solver has to
 reconstruct the data to get them right. :func:`grade_case` grades a χ map (the solver's output on
@@ -43,26 +45,18 @@ from . import challenge, phantoms
 
 # Each entry is drawn per case from the seed. Sizes are absolute (sign drawn separately).
 PRESETS = {
-    # the default: 6 region shifts, 4 focal sources, no global scale
+    # the default: 6 region shifts, 4 focal sources
     "standard": {
         "region_offsets": {"count": 6, "size_ppm": [0.04, 0.10]},
         "focal_sources": {"count": 4, "radius_mm": [2.5, 4.0], "size_ppm": [0.15, 0.40]},
-        "global_scale": None,
-    },
-    # the standard edits plus a global scale of 0.7-0.85 or 1.2-1.5
-    "standard+scale": {
-        "region_offsets": {"count": 6, "size_ppm": [0.04, 0.10]},
-        "focal_sources": {"count": 4, "radius_mm": [2.5, 4.0], "size_ppm": [0.15, 0.40]},
-        "global_scale": {"ranges": [[0.7, 0.85], [1.2, 1.5]]},
     },
     # region shifts only
     "regions": {
         "region_offsets": {"count": 8, "size_ppm": [0.04, 0.10]},
         "focal_sources": None,
-        "global_scale": None,
     },
     # no edits: the intact twin of a case with the same seed (same noise draw)
-    "intact": {"region_offsets": None, "focal_sources": None, "global_scale": None},
+    "intact": {"region_offsets": None, "focal_sources": None},
 }
 
 # Structures edited by default: the Shi atlas nuclei with at least about 250 voxels per side at
@@ -103,8 +97,11 @@ def draw_augmentations(region_names: dict, augmentations, seed: int) -> dict:
     :func:`qsm_forward.challenge.make_challenge`, the focal source specs and the global scale.
     Uses its own random stream (not the challenge's), so the same seed gives the same draws."""
     aug = _resolve_preset(augmentations)
+    unknown = set(aug) - {"region_offsets", "focal_sources"}
+    if unknown:
+        raise ValueError(f"unknown augmentations {sorted(unknown)}; use region_offsets and focal_sources")
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0x51CA5E]))
-    plan = {"augmentations": aug, "values": None, "sources": [], "global_scale": None}
+    plan = {"augmentations": aug, "values": None, "sources": []}
 
     ro = aug.get("region_offsets")
     if ro and ro.get("count", 0) > 0:
@@ -137,14 +134,6 @@ def draw_augmentations(region_names: dict, augmentations, seed: int) -> dict:
                 rim_probability=0.0, central_vein_probability=0.0, elongation=(1.0, 1.4),
                 gap_mm=float(fs.get("gap_mm", 8.0))))
 
-    gs = aug.get("global_scale")
-    if gs:
-        if isinstance(gs, (int, float)):
-            plan["global_scale"] = float(gs)
-        else:
-            ranges = gs["ranges"]
-            lo, hi = ranges[int(rng.integers(len(ranges)))]
-            plan["global_scale"] = round(float(rng.uniform(lo, hi)), 4)
     return plan
 
 
@@ -210,13 +199,14 @@ def new_seed() -> int:
 
 def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, dict, None] = "standard",
               shi_raw: Optional[str] = None, shi_processed: Optional[str] = None,
-              subject: Optional[dict] = None, give_labels: bool = True, cache_subject: bool = False,
+              subject: Optional[dict] = None, give_labels: bool = False, cache_subject: bool = False,
               **challenge_kwargs) -> dict:
     """Make one hidden-truth case in ``out``: ``out/task`` (hand this to the solver) and
     ``out/answers`` (keep it). The source is a Shi et al. 2022 subject (``shi_raw`` +
     ``shi_processed``, see :func:`qsm_forward.challenge.load_shi_subject`) or a ``subject`` dict
     in the same form. ``augmentations`` is a :data:`PRESETS` name or a dict with the keys
-    ``region_offsets``, ``focal_sources`` and ``global_scale``. Other keyword arguments go to
+    ``region_offsets`` and ``focal_sources``. ``give_labels`` adds the region label map to the task
+    (default: magnitude, phase and sidecars only). Other keyword arguments go to
     :func:`qsm_forward.challenge.make_challenge` (e.g. ``acq_TEs``, ``acq_B0``, ``noise_sigma``).
 
     The same source, augmentations and seed give the same case. A case made with
@@ -242,11 +232,11 @@ def make_case(out: str, seed: Optional[int] = None, augmentations: Union[str, di
         flip_angle=subject["flip_angle"], affine=subject["affine"],
         noise_sigma=challenge_kwargs.pop("noise_sigma", subject.get("noise_sigma")),
         tissue_labels=subject.get("tissue_labels"), give_labels=give_labels, source=subject.get("source"),
-        global_scale=plan["global_scale"], sources=plan["sources"] or None, **challenge_kwargs)
+        sources=plan["sources"] or None, **challenge_kwargs)
     spec = {"what": "hidden-truth QSM case; grade with qsm_forward.cases.grade_case or "
                     "'qsm-forward-challenge grade <answers> --chi-map <map>'",
             "seed": int(seed), "augmentations": plan["augmentations"],
-            "global_scale": plan["global_scale"], "tolerances": DEFAULT_TOLERANCES}
+            "r2star_coupling": res["generation"].get("r2star_coupling"), "tolerances": DEFAULT_TOLERANCES}
     with open(os.path.join(answer_dir, "grading_spec.json"), "w") as fh:
         json.dump(spec, fh, indent=1)
     return {"task_dir": task_dir, "answer_dir": answer_dir, "seed": int(seed), "plan": plan,

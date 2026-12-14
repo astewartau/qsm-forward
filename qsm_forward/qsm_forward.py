@@ -272,6 +272,10 @@ class TissueParams:
     chi_neg : str or ndarray or None
         Optional path or array for diamagnetic susceptibility (chi-, <= 0).
         If None, derived from chi as min(0, chi).
+    maps_B0 : float or None
+        Field strength (T) at which the R1 and R2* maps were measured. The bundled head phantom's maps
+        are 7 T: with maps_B0=7 and a 3 T simulation, generate_bids scales them to 3 T as the
+        reference does (scale_maps_to_3t: R2* x 0.5, R1 per tissue). None (default): used as given.
     chisep_tissue_params : dict or None
         Per-tissue parameters of the chi-sep build (generate_chisep_maps); None is
         CHISEP_TISSUE_PARAMS (Ridani et al. 2026 as published, no calcification).
@@ -300,6 +304,7 @@ class TissueParams:
             chisep_anisotropy = False,
             chisep_apply_brain_mask = True,
             chisep_tissue_params = None,
+            maps_B0 = None,
     ):
         if isinstance(chi, str) and not os.path.exists(os.path.join(root_dir, chi)):
             raise ValueError(f"Path to chi is invalid! ({os.path.join(root_dir, chi)})")
@@ -325,11 +330,23 @@ class TissueParams:
         self._chisep_apply_brain_mask = chisep_apply_brain_mask
         self._chisep_tissue_params = chisep_tissue_params
         self._apply_mask = apply_mask
+        self._maps_B0 = maps_B0
         self._voxel_size = voxel_size
         self._affine = None
 
     def set_affine(self, affine):
         self._affine = affine
+
+    @property
+    def source_affine(self):
+        """The affine of the χ input itself (identity for an array), ignoring :meth:`set_affine`."""
+        if isinstance(self._chi, str):
+            return nib.load(self._chi).affine
+        return np.eye(4)
+
+    def _raw_chi_nonzero(self):
+        chi = self._load(self._chi).get_fdata() if isinstance(self._chi, str) else np.asarray(self._chi)
+        return np.array(chi != 0)
 
     def _load(self, nii_path):
         nii = nib.load(nii_path)
@@ -366,19 +383,19 @@ class TissueParams:
     def chi(self): return self._do_apply_mask(self._load(self._chi) if isinstance(self._chi, str) else nib.Nifti1Image(self._chi, affine=self.nii_affine, header=self.nii_header))
 
     @property
-    def mask(self): return self._load(self._mask) if isinstance(self._mask, str) else nib.Nifti1Image(self._mask or np.array(self._chi != 0), affine=self.nii_affine, header=self.nii_header)
+    def mask(self): return self._load(self._mask) if isinstance(self._mask, str) else nib.Nifti1Image(self._mask if self._mask is not None else self._raw_chi_nonzero(), affine=self.nii_affine, header=self.nii_header)
 
     @property
-    def M0(self): return self._do_apply_mask(self._load(self._M0) if isinstance(self._M0, str) else nib.Nifti1Image(self._M0 or np.array(self.mask.get_fdata() * 1), affine=self.nii_affine, header=self.nii_header))
+    def M0(self): return self._do_apply_mask(self._load(self._M0) if isinstance(self._M0, str) else nib.Nifti1Image(self._M0 if self._M0 is not None else np.array(self.mask.get_fdata() * 1), affine=self.nii_affine, header=self.nii_header))
 
     @property
-    def R1(self): return self._do_apply_mask(self._load(self._R1) if isinstance(self._R1, str) else nib.Nifti1Image(self._R1 or np.array(self.mask.get_fdata() * 1), affine=self.nii_affine, header=self.nii_header))
+    def R1(self): return self._do_apply_mask(self._load(self._R1) if isinstance(self._R1, str) else nib.Nifti1Image(self._R1 if self._R1 is not None else np.array(self.mask.get_fdata() * 1), affine=self.nii_affine, header=self.nii_header))
     
     @property
-    def R2star(self): return self._do_apply_mask(self._load(self._R2star) if isinstance(self._R2star, str) else nib.Nifti1Image(self._R2star or np.array(self.mask.get_fdata() * 50), affine=self.nii_affine, header=self.nii_header))
+    def R2star(self): return self._do_apply_mask(self._load(self._R2star) if isinstance(self._R2star, str) else nib.Nifti1Image(self._R2star if self._R2star is not None else np.array(self.mask.get_fdata() * 50), affine=self.nii_affine, header=self.nii_header))
     
     @property
-    def seg(self): return self._load(self._seg) if isinstance(self._seg, str) else nib.Nifti1Image(self._seg or self.mask.get_fdata(), affine=self.nii_affine, header=self.nii_header)
+    def seg(self): return self._load(self._seg) if isinstance(self._seg, str) else nib.Nifti1Image(self._seg if self._seg is not None else self.mask.get_fdata(), affine=self.nii_affine, header=self.nii_header)
 
     @property
     def v1(self):
@@ -577,7 +594,7 @@ class ReconParams:
         self.TEs = TEs
         self.flip_angle = flip_angle
         self.B0 = B0
-        self.B0_dir = B0_dir
+        self.B0_dir = _unit(B0_dir)        # a direction: [0, 0, 2] and [0, 0, 1] are the same
         self.phase_offset = phase_offset
         self.generate_phase_offset = generate_phase_offset
         self.generate_shim_field = generate_shim_field
@@ -611,10 +628,33 @@ def rotation_matrix_from_vectors(vec1, vec2):
     
     return rotation_matrix
 
-def adjust_affine_for_B0_direction(affine, B0_dir):
-    B0_dir_normalized = B0_dir / np.linalg.norm(B0_dir)
-    rotation_matrix = np.linalg.inv(rotation_matrix_from_vectors([0, 0, 1], B0_dir_normalized))
-    return affine.dot(np.vstack([np.column_stack([rotation_matrix, [0, 0, 0]]), [0, 0, 0, 1]]))
+def adjust_affine_for_B0_direction(affine, B0_dir, shape=None):
+    """Affine to write for a simulation whose B0 lies along ``B0_dir`` in the array's own (physical)
+    axes, so that a reader taking B0 as the world z axis finds that direction.
+
+    The input's rotation R0 (the affine's columns divided by the voxel sizes) maps ``B0_dir`` to the
+    world direction w = R0 b; the output is rotated in world space by the smallest rotation Q taking
+    w to z: A' = Q A, so the voxel sizes and any obliquity of the input are kept and only the
+    orientation relative to B0 changes. With ``shape`` the rotation is about the centre of the field
+    of view (so the volume stays where it was); otherwise about the world origin. Raises for a
+    sheared affine (columns not orthogonal), which has no single B0 direction per voxel axis."""
+    affine = np.asarray(affine, dtype=float)
+    M = affine[:3, :3]
+    vox = np.linalg.norm(M, axis=0)
+    R0 = M / vox
+    if not np.allclose(R0.T @ R0, np.eye(3), atol=1e-4):
+        raise ValueError("the input affine is sheared; B0 direction is undefined per voxel axis")
+    w = R0 @ _unit(B0_dir)
+    Q = rotation_matrix_from_vectors(w, np.array([0.0, 0.0, 1.0]))
+    out = np.eye(4)
+    out[:3, :3] = Q @ M
+    if shape is None:
+        out[:3, 3] = Q @ affine[:3, 3]
+    else:
+        c = (np.asarray(shape[:3], float) - 1) / 2.0
+        p = M @ c + affine[:3, 3]            # world position of the centre voxel, kept fixed
+        out[:3, 3] = p - out[:3, :3] @ c
+    return out
 
 def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_dir, save_chi=True, save_mask=True, save_segmentation=True, save_field=False, save_shimmed_field=False, save_shimmed_offset_field=False, save_chi_pos=False, save_chi_neg=False, save_r2prime=False, dr=DR_KERNEL, dr_neg=None, dr_pos_map=None, dr_neg_map=None, chisep_signal=False, chisep_multicompartment=False, chisep_hc_b0=None, anisotropy=False, save_r2=False, save_dr_pos=False, save_dr_neg=False, save_t2=False, save_se=False, r2prime_source="formula", signal_factor=None):
     """
@@ -719,7 +759,10 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
     rng = np.random.default_rng(recon_params.random_seed)
 
     # adjust affine for B0 direction
-    affine = adjust_affine_for_B0_direction(tissue_params.nii_affine.copy(), recon_params.B0_dir)
+    # from the tissue's own affine every time, so a second call with the same TissueParams does
+    # not rotate it again
+    affine = adjust_affine_for_B0_direction(tissue_params.source_affine, recon_params.B0_dir,
+                                            shape=tissue_params.nii_header.get_data_shape())
     tissue_params.set_affine(affine)
 
     # the grid the acquisition actually samples, which the signal and every ground-truth
@@ -940,12 +983,27 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
             if m.any():
                 R1_data[m] = R1_data[m] / factor
 
+    # The standard (non chi-sep) signal reads R1 and R2* directly; maps measured at 7 T (the bundled
+    # head) are scaled to 3 T as Map_creation_3T.m does when the tissue says so (maps_B0=7)
+    R2star_data = tissue_params.R2star.get_fdata()
+    maps_B0 = getattr(tissue_params, "_maps_B0", None)
+    if not chisep_signal and maps_B0 is not None and maps_B0 != recon_params.B0:
+        if maps_B0 == 7 and recon_params.B0 == 3:
+            print("Scaling R1 and R2* maps from 7T to 3T (Map_creation_3T.m)...")
+            scaled = scale_maps_to_3t(np.zeros_like(R2star_data), R2star_data, R1_data, tissue_params.seg.get_fdata())
+            R2star_data, R1_data = scaled['R2star'], scaled['R1']
+        else:
+            print(f"WARNING: R1/R2* maps are for {maps_B0} T and are used unchanged at {recon_params.B0} T "
+                  f"(only 7 T -> 3 T scaling is available)")
+
     # signal-derived R2' (r2prime_source="fitted"): log-linear fits of the noiseless
     # GRE and SE magnitudes, accumulated echo by echo on the acquired grid
     gre_fit = MonoExponentialRateFit(recon_params.TEs) if fit_r2p else None
     se_fit = MonoExponentialRateFit(recon_params.se_TEs) if fit_r2p else None
 
     # signal model
+    gre_sigma = None
+    se_sigma = None
     multiecho = len(recon_params.TEs) > 1
     for i in range(len(recon_params.TEs)):
         print(f"Computing MR signal for echo {i+1}...")
@@ -959,7 +1017,7 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
             flip_angle=recon_params.flip_angle,
             phase_offset=phase_offset,
             R1=R1_data,
-            R2star=tissue_params.R2star.get_fdata(),
+            R2star=R2star_data,
             M0=tissue_params.M0.get_fdata(),
             R2=R2_data,
             dr_pos=dr_pos_data,
@@ -985,10 +1043,13 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
         if slice_phase_offsets is not None:
             sigHR_cropped = sigHR_cropped * slice_phase_ramp
 
-        # noise
-        if recon_params.random_seed is not None:
-            print(f"Simulating noise for echo {i+1} with random seed {recon_params.random_seed}...")
-            sigHR_cropped_noisy = add_noise(sigHR_cropped, peak_snr=recon_params.peak_snr, rng=rng)
+        # noise: one SD for every echo, set from the first echo's peak (PeakSNR is the SNR of the
+        # brightest voxel of echo 1); added whenever PeakSNR is finite, seeded if random_seed is set
+        if np.isfinite(recon_params.peak_snr):
+            if gre_sigma is None:
+                gre_sigma = float(np.max(np.abs(sigHR_cropped))) / recon_params.peak_snr
+            print(f"Simulating noise for echo {i+1} (SD {gre_sigma:.4g}, seed {recon_params.random_seed})...")
+            sigHR_cropped_noisy = add_noise(sigHR_cropped, rng=rng, sigma=gre_sigma)
         else:
             sigHR_cropped_noisy = np.array(sigHR_cropped)
         del sigHR_cropped
@@ -1025,7 +1086,8 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
             'VoxelSize': grid.voxel_size.tolist(),
             'SliceThickness': grid.slice_thickness,
             'SliceGap': grid.slice_gap,
-            'PeakSNR': recon_params.peak_snr if recon_params.peak_snr != np.inf else "inf"
+            'PeakSNR': recon_params.peak_snr if recon_params.peak_snr != np.inf else "inf",
+            'NoiseSD': gre_sigma if gre_sigma is not None else 0.0,
         }
         if slice_phase_offsets is not None:
             json_dict['SlicePhaseOffsets'] = slice_phase_offsets.tolist()
@@ -1098,10 +1160,12 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
             if not save_se:
                 continue
 
-            # noise (complex noise -> Rician magnitude, matching the GRE path)
-            if recon_params.random_seed is not None:
-                print(f"Simulating noise for SE echo {i+1} with random seed {recon_params.random_seed}...")
-                sigHR_cropped_noisy = add_noise(sigHR_cropped, peak_snr=recon_params.peak_snr, rng=rng)
+            # noise (complex noise -> Rician magnitude, matching the GRE path; one SD for the train)
+            if np.isfinite(recon_params.peak_snr):
+                if se_sigma is None:
+                    se_sigma = float(np.max(np.abs(sigHR_cropped))) / recon_params.peak_snr
+                print(f"Simulating noise for SE echo {i+1} (SD {se_sigma:.4g})...")
+                sigHR_cropped_noisy = add_noise(sigHR_cropped, rng=rng, sigma=se_sigma)
             else:
                 sigHR_cropped_noisy = np.array(sigHR_cropped)
             del sigHR_cropped
@@ -1132,6 +1196,7 @@ def generate_bids(tissue_params: TissueParams, recon_params: ReconParams, bids_d
                 'SliceThickness': grid.slice_thickness,
                 'SliceGap': grid.slice_gap,
                 'PeakSNR': recon_params.peak_snr if recon_params.peak_snr != np.inf else "inf",
+                'NoiseSD': se_sigma if se_sigma is not None else 0.0,
                 'PulseSequenceType': 'Spin Echo',
                 'ImageType': ['M', 'MAGNITUDE'],
             }
@@ -2653,7 +2718,7 @@ def generate_se_signal(TR=1.0, TE=30e-3, R1=1, R2=50, M0=1):
     sig[np.isnan(sig)] = 0
     return sig
 
-def add_noise(sig, peak_snr=np.inf, rng=None):
+def add_noise(sig, peak_snr=np.inf, rng=None, sigma=None):
     """
     Add complex Gaussian noise to a signal.
 
@@ -2665,6 +2730,9 @@ def add_noise(sig, peak_snr=np.inf, rng=None):
         The peak signal-to-noise ratio, by default np.inf
     rng : numpy.random.Generator, optional
         A random number Generator. If None, a new Generator will be created.
+    sigma : float, optional
+        Noise SD per channel. Default max|sig| / peak_snr. Pass the same sigma for every echo of
+        an acquisition (noise does not change with echo time; see generate_bids).
 
     Returns
     -------
@@ -2677,8 +2745,9 @@ def add_noise(sig, peak_snr=np.inf, rng=None):
         rng = np.random.default_rng()
 
     noise = rng.standard_normal(sig.shape) + 1j * rng.standard_normal(sig.shape)
-    sig_noisy = sig + (noise * np.max(np.abs(sig))) / peak_snr
-    return sig_noisy
+    if sigma is None:
+        sigma = np.max(np.abs(sig)) / peak_snr
+    return sig + noise * sigma
 
 
 def resize(nii, voxel_size, interpolation='continuous'):
@@ -2709,14 +2778,12 @@ def resize(nii, voxel_size, interpolation='continuous'):
     if np.array_equal(original_shape, target_shape):
         return nii
 
-    # Create a new affine matrix that directly sets the diagonal to the new voxel sizes
-    new_affine = np.eye(4)
-    new_affine[:3, :3] = nii.affine[:3, :3]
-    scale_factors = np.divide(nii.header.get_zooms(), voxel_size)
-
-    # Adjust the voxel sizes in the new affine
-    for i in range(3):
-        new_affine[i, i] = nii.affine[i, i] / scale_factors[i]
+    # Scale each column of the affine (voxel axis i) by the new / old voxel size and keep the
+    # translation, so voxel i of the new grid sits at old voxel i * scale, as with k-space cropping
+    # (crop_kspace). Scaling only the diagonal is wrong for rotated or permuted affines.
+    zooms = np.linalg.norm(nii.affine[:3, :3], axis=0)
+    new_affine = nii.affine.copy()
+    new_affine[:3, :3] = nii.affine[:3, :3] * (np.asarray(voxel_size, float)[:3] / zooms)[None, :]
 
     # If using nearest interpolation (binary mask), cast the data to float32 to avoid casting issues
     if interpolation == 'nearest':
@@ -2996,6 +3063,15 @@ class ReconGrid:
         return np.asarray(values).reshape(shape)
 
 
+def _unit(v):
+    """``v`` as a float unit vector."""
+    v = np.asarray(v, dtype=float).reshape(3)
+    n = np.linalg.norm(v)
+    if n == 0:
+        raise ValueError("B0_dir must not be the zero vector")
+    return v / n
+
+
 def _generate_3d_dipole_kernel(data_shape, voxel_size, B0_dir):
     """
     Generate a 3D dipole kernel.
@@ -3017,19 +3093,17 @@ def _generate_3d_dipole_kernel(data_shape, voxel_size, B0_dir):
         A 3D array representing the dipole kernel.
 
     """
-    kx, ky, kz = np.meshgrid(
-        np.arange(-data_shape[1], data_shape[1]),
-        np.arange(-data_shape[0], data_shape[0]),
-        np.arange(-data_shape[2], data_shape[2])
+    # k along array axis i comes from that axis's size and voxel size ('ij' indexing); the grid
+    # is 2N per axis (the field is computed on a 2x padded volume) with spacing 1 / (2 N v)
+    b = _unit(B0_dir)
+    k0, k1, k2_ = np.meshgrid(
+        *[np.arange(-int(n), int(n)) / (2.0 * float(v) * int(n)) for n, v in zip(data_shape[:3], voxel_size[:3])],
+        indexing='ij'
     )
 
-    kx = kx / (2 * voxel_size[0] * np.max(np.abs(kx)))
-    ky = ky / (2 * voxel_size[1] * np.max(np.abs(ky)))
-    kz = kz / (2 * voxel_size[2] * np.max(np.abs(kz)))
-
-    k2 = kx**2 + ky**2 + kz**2
+    k2 = k0**2 + k1**2 + k2_**2
     k2[k2 == 0] = np.finfo(float).eps
-    D = np.fft.fftshift(1 / 3 - ((kx * B0_dir[1] + ky * B0_dir[0] + kz * B0_dir[2])**2 / k2))
+    D = np.fft.fftshift(1 / 3 - ((k0 * b[0] + k1 * b[1] + k2_ * b[2])**2 / k2))
     
     return D
 
