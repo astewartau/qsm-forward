@@ -109,7 +109,7 @@ SHI_ATLAS_CLASSES = {1: "putamen", 2: "putamen", 3: "caudate", 4: "caudate", 5: 
 REGION_NAME_CLASSES = {"PU": "putamen", "CN": "caudate", "NAC": "accumbens", "VeP": "pallidum", "GP": "pallidum",
                        "SN": "sn_stn", "STN": "sn_stn", "RN": "red_nucleus", "DN": "dentate", "HN": "thalamus",
                        "AN": "thalamus", "MN": "thalamus", "IML": "thalamus", "LN": "thalamus", "Pul": "thalamus",
-                       "TH": "thalamus", "HC": "hippo_amyg", "AM": "hippo_amyg"}
+                       "TH": "thalamus", "HC": "hippo_amyg", "AM": "hippo_amyg", "VDC": "ventral_dc"}
 LABEL_MAPPINGS = {"synthseg": SYNTHSEG, "freesurfer": SYNTHSEG, "shi-atlas": SHI_ATLAS_CLASSES}
 # region names for edits and grading when the regions come from a SynthSeg/FreeSurfer label map
 SYNTHSEG_REGIONS = {
@@ -120,6 +120,7 @@ SYNTHSEG_REGIONS = {
     26: ("NAC_L", "accumbens, left"), 58: ("NAC_R", "accumbens, right"),
     17: ("HC_L", "hippocampus, left"), 53: ("HC_R", "hippocampus, right"),
     18: ("AM_L", "amygdala, left"), 54: ("AM_R", "amygdala, right"),
+    28: ("VDC_L", "ventral diencephalon, left"), 60: ("VDC_R", "ventral diencephalon, right"),
 }
 
 TEXTURE_MODEL_FILE = os.path.join(os.path.dirname(__file__), "head_data", "texture-model-shi-3T.json")
@@ -725,16 +726,33 @@ def load_shi_head(shi_raw: str, shi_processed: str, labels: Optional[str] = None
     return SourceHead.from_subject(s)
 
 
-def load_nifti_head(magnitude: str, TEs, mask: str, labels: str, label_mapping: Union[str, dict] = "synthseg",
-                    phase: Optional[str] = None, field_ppm: Optional[str] = None, chi: Optional[str] = None,
+def label_mask(labels: np.ndarray) -> np.ndarray:
+    """The brain mask a label map gives: every labelled voxel, with holes filled."""
+    return ndi.binary_fill_holes(np.asarray(labels) > 0)
+
+
+def auto_phase_scale(phase: np.ndarray) -> Optional[float]:
+    """None for phase already in radians (|phase| <= π, to rounding); otherwise π / 2^n for the
+    smallest 2^n >= max |phase| (scanner integers: Siemens -4096..4095 -> π/4096)."""
+    m = float(np.nanmax(np.abs(phase)))
+    if m <= math.pi + 1e-3:
+        return None
+    return math.pi / 2.0 ** math.ceil(math.log2(m))
+
+
+def load_nifti_head(magnitude, TEs, labels: str, mask: Optional[str] = None, label_mapping: Union[str, dict] = "synthseg",
+                    phase=None, field_ppm: Optional[str] = None, chi: Optional[str] = None,
                     r1: Optional[str] = None, regions: Optional[str] = None, region_names: Optional[dict] = None,
                     B0: float = 3.0, TR: float = 0.035, flip_angle: float = 15.0, B0_dir=(0.0, 0.0, 1.0),
-                    phase_scale: Optional[float] = None) -> SourceHead:
+                    phase_scale: Union[float, str, None] = "auto") -> SourceHead:
     """Any multi-echo GRE head from NIfTI files on one grid. ``magnitude`` and ``phase`` are 4-D
     (echoes last) or a list of 3-D files, one per echo; phase in radians, or scanner units mapped to
-    [-π, π) with ``phase_scale`` (e.g. π/4096). ``labels`` with ``label_mapping`` give the classes.
-    Without ``regions``, regions for edits and grading come from ``labels`` when the mapping is
-    SynthSeg/FreeSurfer (:data:`SYNTHSEG_REGIONS`). ``r1`` in s⁻¹; ``chi`` and ``field_ppm`` in ppm."""
+    [-π, π) with ``phase_scale`` (e.g. π/4096; ``"auto"``, the default: :func:`auto_phase_scale`).
+    ``labels`` with ``label_mapping`` give the classes. ``mask`` (default: the outline of the label
+    map, :func:`label_mask`): a brain mask that leaves voxels unlabelled puts them in the
+    ``unsegmented`` class, which gets no anatomical χ. Without ``regions``, regions for edits and
+    grading come from ``labels`` when the mapping is SynthSeg/FreeSurfer (:data:`SYNTHSEG_REGIONS`).
+    ``r1`` in s⁻¹; ``chi`` and ``field_ppm`` in ppm."""
     import nibabel as nib
 
     def stack(p):
@@ -747,11 +765,16 @@ def load_nifti_head(magnitude: str, TEs, mask: str, labels: str, label_mapping: 
     ph = None
     if phase is not None:
         ph = stack(phase)[0]
+        if phase_scale == "auto":
+            phase_scale = auto_phase_scale(ph)
         if phase_scale is not None:
             ph = ph * float(phase_scale)
     ld = lambda p, dt=np.float32: None if p is None else np.asarray(nib.load(p).dataobj).astype(dt)
     lab = ld(labels, np.int32)
-    brain = ld(mask) > 0
+    if lab.shape != mag.shape[:3]:
+        raise InputError(f"label map {labels} has shape {lab.shape}; the magnitude grid is {mag.shape[:3]} "
+                         f"(resample it onto the GRE grid first)")
+    brain = label_mask(lab) if mask is None else ld(mask) > 0
     reg, names = ld(regions, np.int32), region_names
     mp = load_label_mapping(label_mapping)
     if reg is None and mp == SYNTHSEG:
@@ -763,7 +786,66 @@ def load_nifti_head(magnitude: str, TEs, mask: str, labels: str, label_mapping: 
                       region_names=names, affine=img.affine, B0_dir=list(B0_dir), TR=float(TR),
                       flip_angle=float(flip_angle),
                       source={"magnitude": str(magnitude), "labels": os.path.abspath(labels),
-                              "chi": None if chi is None else os.path.abspath(chi)})
+                              "mask": "label map outline" if mask is None else os.path.abspath(mask),
+                              "phase_scale": phase_scale, "chi": None if chi is None else os.path.abspath(chi)})
+
+
+def find_bids_gre(bids_dir: str, subject: str, session: Optional[str] = None, acq: Optional[str] = None,
+                  run: Optional[str] = None) -> dict:
+    """The multi-echo GRE of one subject in a BIDS dataset (``*_echo-N_part-{mag,phase}_MEGRE``):
+    magnitude and phase files in echo order and the protocol from the sidecars (EchoTime,
+    MagneticFieldStrength, RepetitionTime, FlipAngle). ``session``, ``acq``, ``run`` pick one run when
+    there are several."""
+    import glob
+    import re
+    sub = subject if str(subject).startswith("sub-") else f"sub-{subject}"
+    base = os.path.join(bids_dir, sub)
+    if not os.path.isdir(base):
+        raise InputError(f"{base}: no such subject folder")
+    files = sorted(glob.glob(os.path.join(base, "**", "anat", "*_part-mag_MEGRE.nii*"), recursive=True))
+    want = [("ses", session), ("acq", acq), ("run", run)]
+    keep = []
+    for f in files:
+        n = os.path.basename(f)
+        if all(v is None or re.search(rf"_{k}-{re.escape(str(v))}_", "_" + n) for k, v in want):
+            keep.append(f)
+    runs = {}
+    for f in keep:
+        m = re.search(r"_echo-(\d+)_part-mag_MEGRE", f)
+        if m:
+            runs.setdefault(f[:m.start()], {})[int(m.group(1))] = f
+    if not runs:
+        raise InputError(f"{base}: no *_echo-N_part-mag_MEGRE files" + (" matching the session/acq/run given" if keep != files else ""))
+    if len(runs) > 1:
+        raise InputError(f"{base}: {len(runs)} multi-echo GRE runs ({', '.join(os.path.basename(r) for r in sorted(runs))}); "
+                         f"choose one with session, acq or run")
+    stem, echoes = runs.popitem()
+    mags = [echoes[e] for e in sorted(echoes)]
+    phs = [m.replace("_part-mag_", "_part-phase_") for m in mags]
+    for p in phs:
+        if not os.path.exists(p):
+            raise InputError(f"{p}: missing phase echo")
+    side = lambda p: json.load(open(re.sub(r"\.nii(\.gz)?$", ".json", p))) if os.path.exists(
+        re.sub(r"\.nii(\.gz)?$", ".json", p)) else {}
+    js = [side(p) or side(m) for p, m in zip(phs, mags)]
+    if any("EchoTime" not in j for j in js):
+        raise InputError(f"{stem}: every echo needs a sidecar with EchoTime")
+    j0 = js[0]
+    return {"magnitude": mags, "phase": phs, "TEs": [float(j["EchoTime"]) for j in js],
+            "B0": float(j0.get("MagneticFieldStrength", 3.0)), "TR": float(j0.get("RepetitionTime", 0.035)),
+            "flip_angle": float(j0.get("FlipAngle", 15.0)), "stem": stem}
+
+
+def load_bids_head(bids_dir: str, subject: str, labels: str, mask: Optional[str] = None,
+                   label_mapping: Union[str, dict] = "synthseg", session: Optional[str] = None,
+                   acq: Optional[str] = None, run: Optional[str] = None,
+                   phase_scale: Union[float, str, None] = "auto") -> SourceHead:
+    """A source head from one subject's multi-echo GRE in a BIDS dataset (:func:`find_bids_gre`) and
+    a label map on its grid (e.g. SynthSeg of the first echo: ``qsmxt segment``)."""
+    g = find_bids_gre(bids_dir, subject, session, acq, run)
+    return load_nifti_head(g["magnitude"], g["TEs"], labels, mask=mask, label_mapping=label_mapping,
+                           phase=g["phase"], B0=g["B0"], TR=g["TR"], flip_angle=g["flip_angle"],
+                           phase_scale=phase_scale)
 
 
 # ---------------------------------------------------------------------------------------------

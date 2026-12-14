@@ -475,7 +475,7 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
                    keep_work: bool = False, source: Optional[dict] = None, clean: Optional[dict] = None,
                    workers: int = 2, r2star_coupling: bool = True, sources: Optional[list] = None,
                    source_edge_mm: float = 15.0, source_region_gap_mm: float = 6.0, log=print,
-                   overwrite: Optional[bool] = None) -> dict:
+                   overwrite: Optional[bool] = None, noise_seed: Optional[int] = None) -> dict:
     """Build one challenge: task folder (handed to the solver) and answer folder (kept back).
 
     ``chi``, ``magnitude`` (echoes last), ``mask``, ``regions`` are on one grid of ``voxel_size``
@@ -498,6 +498,9 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
 
     ``give_labels`` (default False) puts the region label map in the task folder. Without it the task
     holds only what a scanner gives (magnitude, phase, sidecars); grading from a χ map works either way.
+
+    ``noise_seed``: draw the noise from this seed instead of ``seed``, so the same edits (and sources)
+    get a new noise draw: a noise replicate. Default: the noise follows ``seed``.
 
     ``overwrite``: if the task or answer folder already holds files, remove what an earlier run wrote
     (True), refuse with :class:`qsm_forward.checks.InputError` (False), or carry on with a warning
@@ -524,6 +527,9 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     # spawn(3)[:2] equals spawn(2): tasks without sources keep their values and noise draws
     rng_values, rng_noise, rng_sources = [np.random.default_rng(s) for s in ss.spawn(3)]
     # 63 bits: a short noise seed could be found by matching the noise in the air of the task images
+    noise_seed_given = noise_seed
+    if noise_seed is not None:        # a noise replicate: values and sources from seed, noise from its own seed
+        rng_noise = np.random.default_rng(np.random.SeedSequence([int(noise_seed), 0x4015E]))
     noise_seed = int(rng_noise.integers(2 ** 63 - 1, dtype=np.int64))
     region_names = dict(region_names)
     if noise_sigma is None:
@@ -698,6 +704,7 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
                    [(k, *region_names[k]) for k in sorted(region_names)])
 
     gen = {"qsm_forward_version": _version(), "seed": int(seed), "noise_seed": noise_seed,
+           "noise_seed_given": None if noise_seed_given is None else int(noise_seed_given),
            "values_file": (values or {}).get("path"), "noise_sigma": float(noise_sigma or 0.0),
            "upsample": f, "halo_mm": halo_mm, "give_labels": bool(give_labels),
            "r2star_coupling": coupling, "focal": list(focal.values()),
@@ -886,12 +893,33 @@ def _parser():
 
     c = sub.add_parser("case", formatter_class=fmt,
                        help="build a hidden-truth case with random, seeded edits (qsm_forward.cases)")
-    c.add_argument("--shi-raw", required=True, help="raw orientation-1 file of one subject, e.g. "
-                   "shi/raw/subject1/1.mat (from 'download-shi')")
-    c.add_argument("--shi-processed", required=True, help="the same subject's processed folder, e.g. shi/processed/Subject1")
-    c.add_argument("--seed", type=int, default=None, help="seeds every random choice: regions, values, sources, noise. "
-                   "Default: a random 128-bit seed, recorded only in the answers. A short seed can be found from the "
-                   "noise in the task images, so keep any seed you give secret")
+    cs = c.add_argument_group("source head: a Shi et al. 2022 subject, a BIDS multi-echo GRE, or NIfTI files")
+    cs.add_argument("--shi-raw", help="raw orientation-1 file of one subject, e.g. shi/raw/subject1/1.mat "
+                    "(from 'download-shi')")
+    cs.add_argument("--shi-processed", help="the same subject's processed folder, e.g. shi/processed/Subject1")
+    cs.add_argument("--bids", metavar="DIR", help="a BIDS dataset; the subject's *_echo-N_part-{mag,phase}_MEGRE "
+                    "files and sidecars (echo times, field strength, TR, flip angle) are the source. Needs --labels")
+    cs.add_argument("--bids-subject", help="subject label (with or without 'sub-')")
+    cs.add_argument("--bids-session", default=None, help="session label, if the subject has several")
+    cs.add_argument("--bids-acq", default=None, help="acq label, if the subject has several GRE runs")
+    cs.add_argument("--bids-run", default=None, help="run label, if the subject has several GRE runs")
+    cs.add_argument("--magnitude", nargs="+", help="NIfTI source: magnitude, one 4-D file (echoes last) or one file "
+                    "per echo. Needs --phase, --source-TEs and --labels")
+    cs.add_argument("--phase", nargs="+", help="NIfTI source: phase in the same form (radians, or scanner "
+                    "integers, scaled to radians automatically)")
+    cs.add_argument("--source-TEs", type=float, nargs="+", help="NIfTI source: echo times (s)")
+    cs.add_argument("--source-B0", type=float, default=3.0, help="NIfTI source: field strength (T)")
+    cs.add_argument("--source-TR", type=float, default=0.035, help="NIfTI source: TR (s)")
+    cs.add_argument("--source-flip-angle", type=float, default=15.0, help="NIfTI source: flip angle (degrees)")
+    cs.add_argument("--mask", default=None, help="BIDS/NIfTI source: brain mask on the GRE grid. Default: the "
+                    "outline of --labels (every labelled voxel, holes filled)")
+    c.add_argument("--seed", type=int, default=None, help="seeds every random choice: head, regions, values, sources, "
+                   "noise. Default: a random 128-bit seed, recorded only in the answers. A short seed can be found "
+                   "from the noise in the task images, so keep any seed you give secret")
+    c.add_argument("--noise-seed", type=int, default=None, help="draw the noise from this seed instead of --seed: "
+                   "the same case with new noise (a noise replicate)")
+    c.add_argument("--noise-sigma", type=float, default=None, help="complex noise σ in the source magnitude's units; "
+                   "default: estimated from the source; 0: no noise (the noiseless twin)")
     c.add_argument("--out", required=True, help="output folder: <out>/task and <out>/answers")
     c.add_argument("--augmentations", default="standard",
                    help="preset (standard, regions, intact) or a YAML/JSON file with region_offsets and focal_sources")
@@ -904,7 +932,8 @@ def _parser():
     _head_args(c)
     c.add_argument("--warp", action=argparse.BooleanOptionalAction, default=True,
                    help="build the case on a new head made from the subject for this seed (warped, tissue values "
-                   "and texture redrawn; qsm_forward.heads). --no-warp uses the subject's own head and COSMOS χ")
+                   "and texture redrawn; qsm_forward.heads). --no-warp: a Shi subject is used as it is (its own "
+                   "head and COSMOS χ); a BIDS/NIfTI head keeps its anatomy and gets new values and texture")
 
     h = sub.add_parser("head", formatter_class=fmt, help="make one warped head from a Shi subject and write its "
                        "maps (χ, mask, classes, regions, R2*, trust) to look at; 'case' makes and simulates one itself")
@@ -946,7 +975,8 @@ def _head_args(p):
                    help="texture inside each tissue class: 'marques' follows the head's own R2* (Marques et al. "
                    "2021 model, coefficients fitted on the Shi subjects); 'chi' uses the subject's COSMOS χ")
     p.add_argument("--labels", default=None, help="label map of the subject on its grid (NIfTI), e.g. SynthSeg of the "
-                   "first echo; default: white and grey matter from the GRE itself (cruder)")
+                   "first echo; needed for BIDS/NIfTI sources; for Shi subjects optional (default: white and grey matter "
+                   "from the GRE itself, cruder)")
     p.add_argument("--label-mapping", default="synthseg", help="what the --labels values are: 'synthseg' "
                    "(FreeSurfer aseg ids) or a YAML/JSON file of label: class")
 
@@ -993,12 +1023,43 @@ def _main(argv=None):
             raise InputError(f"--augmentations {aug!r} is neither a preset ({', '.join(sorted(cases.PRESETS))}) "
                              f"nor a file")
         check_acquisition(TEs=a.TEs, B0=a.B0, what="case")
-        check_shi_paths(a.shi_raw, a.shi_processed)
         _check_head_args(a)
-        cases.make_case(a.out, a.seed, aug, shi_raw=a.shi_raw, shi_processed=a.shi_processed,
-                        give_labels=a.with_labels, acq_TEs=a.TEs, acq_B0=a.B0, workers=a.workers,
-                        overwrite=a.overwrite, warp=a.warp, texture=a.texture, labels=a.labels,
-                        label_mapping=a.label_mapping)
+        kinds = [k for k, given in (("Shi", a.shi_raw or a.shi_processed), ("BIDS", a.bids),
+                                    ("NIfTI", a.magnitude or a.phase)) if given]
+        if len(kinds) != 1:
+            raise InputError("give one source head: --shi-raw and --shi-processed, --bids and --bids-subject, or "
+                             "--magnitude, --phase and --source-TEs (each BIDS/NIfTI source with --labels)"
+                             + (f"; got {' and '.join(kinds)}" if kinds else ""))
+        kw = dict(give_labels=a.with_labels, acq_TEs=a.TEs, acq_B0=a.B0, workers=a.workers, overwrite=a.overwrite,
+                  warp=a.warp, texture=a.texture, noise_seed=a.noise_seed)
+        if a.noise_sigma is not None:
+            kw["noise_sigma"] = a.noise_sigma
+        if kinds[0] == "Shi":
+            if not (a.shi_raw and a.shi_processed):
+                raise InputError("--shi-raw and --shi-processed go together")
+            check_shi_paths(a.shi_raw, a.shi_processed)
+            cases.make_case(a.out, a.seed, aug, shi_raw=a.shi_raw, shi_processed=a.shi_processed, labels=a.labels,
+                            label_mapping=a.label_mapping, **kw)
+            return 0
+        from . import heads
+        if a.labels is None:
+            raise InputError(f"a {kinds[0]} source needs --labels (a label map on the GRE grid, e.g. SynthSeg from "
+                             f"'qsmxt segment' of the first echo)")
+        if a.mask is not None and not os.path.isfile(a.mask):
+            raise InputError(f"--mask {a.mask}: no such file")
+        if kinds[0] == "BIDS":
+            if not a.bids_subject:
+                raise InputError("--bids needs --bids-subject")
+            src = heads.load_bids_head(a.bids, a.bids_subject, a.labels, mask=a.mask, label_mapping=a.label_mapping,
+                                       session=a.bids_session, acq=a.bids_acq, run=a.bids_run)
+        else:
+            if not (a.magnitude and a.phase and a.source_TEs):
+                raise InputError("a NIfTI source needs --magnitude, --phase and --source-TEs")
+            mag = a.magnitude[0] if len(a.magnitude) == 1 else a.magnitude
+            ph = a.phase[0] if len(a.phase) == 1 else a.phase
+            src = heads.load_nifti_head(mag, a.source_TEs, a.labels, mask=a.mask, label_mapping=a.label_mapping,
+                                        phase=ph, B0=a.source_B0, TR=a.source_TR, flip_angle=a.source_flip_angle)
+        cases.make_case(a.out, a.seed, aug, source_head=src, **kw)
         return 0
     if a.cmd == "head":
         from . import heads
