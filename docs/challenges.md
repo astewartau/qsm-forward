@@ -173,6 +173,34 @@ For robust results:
 | QSMxT defaults, BET mask (iLSQR), region means of its χ map | 3/3 | 14/15 (subthalamic nucleus, 118 voxels, off by 0.013 ppm) | 0.013 ppm | 0.98 |
 | The default file's `reference_ppm` values (a literature-style guess) | 0/3 | 12/15 | | |
 
+## Hidden-truth cases (random edits, map grading)
+
+`qsm-forward-challenge case` makes a task whose edits are all drawn from a seed, for benchmarks with many cases:
+
+```bash
+qsm-forward-challenge download-shi 1 --out shi        # about 330 MB from OSF
+qsm-forward-challenge case --shi-raw shi/raw/subject1/1.mat --shi-processed shi/processed/Subject1 --out cases/c001
+qsm-forward-challenge grade cases/c001/answers --chi-map solver_chi.nii.gz
+```
+
+The `standard` preset shifts one side of 6 of the 11 larger nuclei by 0.04-0.10 ppm, up or down, and adds 4
+small ellipsoids (radius 2.5-4 mm, 0.15-0.40 ppm above or below the tissue around them) in deep white matter, at
+least 15 mm from the brain edge and 6 mm from the nuclei. Both signs get the same R2* change, so the magnitude
+shows where a spot is but not its sign. Other presets: `standard+scale` (also multiplies brain χ by 0.7-0.85 or
+1.2-1.5), `regions`, `intact` (no edits; with the same seed, the unedited twin with the same noise). From Python:
+`qsm_forward.cases.make_case(out, seed=None, augmentations=..., shi_raw=..., shi_processed=...)`.
+
+**Keep the seed secret.** A short seed can be recovered by matching the noise in the air of the task images,
+and the edits follow from it. Without `--seed`, a random 128-bit seed is used and written to the answers only.
+
+`grade --chi-map` measures the regions in the solver's χ map with the answer labels and checks, without
+depending on the χ reference: each edited left-right difference (within 0.015 ppm + 40 % of the true
+difference), each spot's contrast against the tissue 1-3 mm around it (right sign, 0.6-1.4 times the true
+value) and the slope of the demeaned region means against the truth (0.6-1.25, which catches maps on the
+wrong scale). A missing region fails. QSMxT 12.0.0 and 13.2.0 (iLSQR, RTS, TV, defaults otherwise) passed every
+check on three cases (Shi subjects 1, 3, 6); the public COSMOS map, the reference values and maps on the wrong
+scale or sign passed at most 3 of 9-11 checks.
+
 ## What could still let a solver cheat
 
 | Risk | What the generator does | What is left |
