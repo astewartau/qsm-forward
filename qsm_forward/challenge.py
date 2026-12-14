@@ -363,7 +363,8 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
                    acq_B0: Optional[float] = None, upsample: float = 1.5, tissue_labels: Optional[np.ndarray] = None,
                    give_labels: bool = True, halo_mm: float = 1.5, work_dir: Optional[str] = None,
                    keep_work: bool = False, source: Optional[dict] = None, clean: Optional[dict] = None,
-                   workers: int = 2, log=print) -> dict:
+                   workers: int = 2, global_scale: Optional[float] = None, sources: Optional[list] = None,
+                   source_edge_mm: float = 15.0, source_region_gap_mm: float = 6.0, log=print) -> dict:
     """Build one challenge: task folder (handed to the solver) and answer folder (kept back).
 
     ``chi``, ``magnitude`` (echoes last), ``mask``, ``regions`` are on one grid of ``voxel_size``
@@ -373,6 +374,13 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     magnitude's units (None: estimated from the magnitude, :func:`estimate_noise_sigma`; 0: no
     noise). ``values`` from :func:`load_values` (None: no edits). ``tissue_labels``: head phantom
     tissue labels inside the brain (for per-tissue R1; matter only if TR or flip angle change).
+
+    ``global_scale`` multiplies the brain's χ (inside the mask, before the region edits, so edit
+    values stay in absolute ppm). ``sources`` is a list of :class:`qsm_forward.phantoms.SourceSpec`
+    inserted after the region edits (:func:`qsm_forward.phantoms.insert_sources`); a spec without a
+    ``region`` is placed at least ``source_edge_mm`` inside the brain and ``source_region_gap_mm``
+    from every labelled region. Each inserted source becomes a graded region ``focal_NN`` in the
+    answer key (and in the task's label map unless ``give_labels`` is False).
     """
     t_start = _now()
     vox = np.asarray(voxel_size, float)[:3]
@@ -383,8 +391,10 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     mask = np.asarray(mask, bool)
     regions = np.where(mask, np.asarray(regions), 0).astype(np.int32)
     ss = np.random.SeedSequence(int(seed))
-    rng_values, rng_noise = [np.random.default_rng(s) for s in ss.spawn(2)]
+    # spawn(3)[:2] equals spawn(2): tasks without sources keep their values and noise draws
+    rng_values, rng_noise, rng_sources = [np.random.default_rng(s) for s in ss.spawn(3)]
     noise_seed = int(rng_noise.integers(2 ** 31 - 1))
+    region_names = dict(region_names)
     if noise_sigma is None:
         noise_sigma = estimate_noise_sigma(mag, TEs, ndi.binary_erosion(mask, iterations=3))
     resolved = resolve_values(values, region_names, rng_values) if values else {}
@@ -399,7 +409,10 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     reg_ext = np.zeros(ph.chi.shape, np.int32)
     reg_ext[box] = regions
 
-    # 2. region edits on the cleaned truth, inside the brain
+    # 2. global scale, then region edits on the cleaned truth, inside the brain
+    if global_scale is not None and float(global_scale) != 1.0:
+        ph.chi = np.where(ph.mask, ph.chi * float(global_scale), ph.chi).astype(np.float32)
+        log(f"  brain χ scaled x{float(global_scale):.3f}")
     chi_before = ph.chi.copy()
     edited, edit_info = edit_regions(ph.chi, ph.mask, reg_ext, resolved, vox, halo_mm=halo_mm)
     ph.chi = np.where(ph.mask, edited, ph.chi).astype(np.float32)
@@ -409,6 +422,30 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
             continue
         log(f"  {e['name']}: {e['action']} {e['value']:+.4f} -> mean {edit_info[lab]['mean_before']:.4f} -> "
             f"{edit_info[lab]['mean_after']:.4f} ppm")
+
+    # 2b. focal sources, away from the brain edge and from the labelled regions
+    focal = {}
+    if sources:
+        import dataclasses
+        dist_edge = ndi.distance_transform_edt(ph.mask, sampling=vox)
+        near_reg = ndi.distance_transform_edt(reg_ext == 0, sampling=vox) < source_region_gap_mm
+        allowed = ph.mask & (dist_edge >= source_edge_mm) & ~near_reg
+        specs = [dataclasses.replace(sp, region=allowed) if sp.region is None else sp for sp in sources]
+        n_before = len(ph.sources)
+        ph = phantoms.insert_sources(ph, specs, seed=int(rng_sources.integers(2 ** 31 - 1)))
+        base = 100 * (max(region_names) // 100 + 1)
+        for i, rec in enumerate(ph.sources[n_before:], 1):
+            lab = base + i
+            name = f"focal_{i:02d}"
+            reg_ext[(ph.source_labels == rec["id"]) & ph.mask & (reg_ext == 0)] = lab
+            region_names[lab] = (name, "focal region")
+            delta = rec.get("core_delta_chi_ppm", rec.get("delta_chi_ppm"))
+            if delta is None and "chi_ppm" in rec:
+                delta = rec["chi_ppm"] - rec["tissue_chi_ppm"]
+            focal[lab] = {"name": name, "kind": rec["kind"], "delta_ppm": delta,
+                          "radius_mm": rec["radius_mm"], "center_vox_source_grid": rec["center_vox"],
+                          "volume_ml": rec["volume_ml"]}
+            log(f"  {name}: {rec['kind']} radius {rec['radius_mm']:.1f} mm, Δχ {delta:+.3f} ppm")
 
     # 3. finer grid, simulation
     f = float(upsample)
@@ -457,10 +494,11 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
         mean = float(truth[r].mean()) if n else None
         means[lab] = mean
         e = resolved.get(lab)
+        fo = focal.get(lab)
         rows.append({"region": name, "label": int(lab), "description": desc, "n_voxels": n,
                      "true_mean_ppm": None if mean is None else round(mean, 5),
-                     "action": e["action"] if e else "keep",
-                     "value": None if not e else round(e["value"], 5),
+                     "action": e["action"] if e else ("focal" if fo else "keep"),
+                     "value": round(e["value"], 5) if e else (round(float(fo["delta_ppm"]), 5) if fo else None),
                      "mean_before_edit_ppm": None if not e or edit_info[lab]["mean_before"] is None
                      else round(edit_info[lab]["mean_before"], 5)})
     contrasts = []
@@ -486,8 +524,14 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
                [(k, *region_names[k]) for k in sorted(region_names)])
     import yaml
     with open(os.path.join(answer_dir, "values_used.yaml"), "w") as fh:
-        yaml.safe_dump({"seed": int(seed), "regions": {e["name"]: {"action": e["action"], "value": round(e["value"], 6)}
-                                                       for e in resolved.values()}}, fh, sort_keys=False)
+        used = {"seed": int(seed), "regions": {e["name"]: {"action": e["action"], "value": round(e["value"], 6)}
+                                               for e in resolved.values()}}
+        if global_scale is not None:
+            used["global_scale"] = round(float(global_scale), 6)
+        if focal:
+            used["focal"] = {f["name"]: {"kind": f["kind"], "delta_ppm": round(float(f["delta_ppm"]), 6),
+                                         "radius_mm": f["radius_mm"]} for f in focal.values()}
+        yaml.safe_dump(used, fh, sort_keys=False)
 
     # 5. task folder: echoes with plain sidecars, nothing about the truth or the edits
     anat_src = sim["anat"]
@@ -518,6 +562,7 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     gen = {"qsm_forward_version": _version(), "seed": int(seed), "noise_seed": noise_seed,
            "values_file": (values or {}).get("path"), "noise_sigma": float(noise_sigma or 0.0),
            "upsample": f, "halo_mm": halo_mm, "give_labels": bool(give_labels),
+           "global_scale": None if global_scale is None else float(global_scale), "focal": list(focal.values()),
            "source": source or {}, "source_protocol": {"TEs": [float(t) for t in TEs], "B0": B0, "TR": TR,
                                                       "flip_angle": flip_angle, "voxel_size": vox.tolist()},
            "simulation": sim["simulation"], "edits": {e["name"]: {**{k: v for k, v in e.items() if k != "name"},
@@ -662,13 +707,28 @@ def _parser():
     m.add_argument("--workers", type=int, default=2, help="FFT threads")
     m.add_argument("--keep-work", action="store_true", help="keep the intermediate simulation folder")
 
+    c = sub.add_parser("case", help="build a hidden-truth case with random, seeded edits (qsm_forward.cases)")
+    c.add_argument("--shi-raw", required=True, help="raw orientation-1 file of one subject (OSF y6rc3: subjectN/1.mat)")
+    c.add_argument("--shi-processed", required=True, help="the same subject's processed folder (OSF yfms7)")
+    c.add_argument("--seed", type=int, required=True, help="seeds every random choice: regions, values, sources, noise")
+    c.add_argument("--out", required=True, help="output folder: <out>/task and <out>/answers")
+    c.add_argument("--augmentations", default="standard",
+                   help="preset (standard, standard+scale, regions, intact) or a YAML/JSON file with region_offsets, "
+                        "focal_sources and global_scale")
+    c.add_argument("--no-labels", action="store_true", help="leave the region labels out of the task folder")
+    c.add_argument("--TEs", type=float, nargs="+", default=None, help="simulated echo times (s); default the source's")
+    c.add_argument("--B0", type=float, default=None, help="simulated field strength (T); default the source's")
+    c.add_argument("--workers", type=int, default=2, help="FFT threads")
+
     v = sub.add_parser("values", help="write a values file to edit")
     v.add_argument("--example", default="shi-default", choices=["shi-default", "shi-example-asymmetry"])
     v.add_argument("-o", "--output", default="-", help="file to write (default: print)")
 
     g = sub.add_parser("grade", help="score a submission against an answer folder")
     g.add_argument("answers", help="answer folder")
-    g.add_argument("submission", help="CSV/TSV with columns region, chi_ppm")
+    g.add_argument("submission", nargs="?", default=None, help="CSV/TSV with columns region, chi_ppm")
+    g.add_argument("--chi-map", default=None, help="grade a χ map (NIfTI, ppm, task grid) with the hidden-truth "
+                   "checks of qsm_forward.cases.grade_case (left-right differences, focal contrasts, slope)")
     g.add_argument("--tolerance", type=float, default=0.01, help="absolute part of a contrast's pass threshold (ppm)")
     g.add_argument("--relative-tolerance", type=float, default=0.35,
                    help="relative part: a contrast passes if |error| <= tolerance + this x |true difference|")
@@ -691,7 +751,24 @@ def main(argv=None):
             with open(a.output, "w") as fh:
                 fh.write(text)
         return 0
+    if a.cmd == "case":
+        from . import cases
+        aug = a.augmentations
+        if os.path.isfile(aug):
+            import yaml
+            aug = yaml.safe_load(open(aug))
+        cases.make_case(a.out, a.seed, aug, shi_raw=a.shi_raw, shi_processed=a.shi_processed,
+                        give_labels=not a.no_labels, acq_TEs=a.TEs, acq_B0=a.B0, workers=a.workers)
+        return 0
+    if a.cmd == "grade" and a.chi_map:
+        from . import cases
+        res = cases.grade_case(a.answers, chi_map=a.chi_map,
+                               submission=read_submission(a.submission) if a.submission else None)
+        print(json.dumps(res, indent=1) if a.json else cases.format_grade(res))
+        return 0
     if a.cmd == "grade":
+        if not a.submission:
+            raise SystemExit("give a submission CSV or --chi-map")
         res = grade(a.answers, read_submission(a.submission), a.tolerance, a.relative_tolerance)
         if a.json:
             print(json.dumps(res, indent=1))
