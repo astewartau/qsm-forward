@@ -70,15 +70,16 @@ PRESETS = {
 # 30-170 voxels) are measured with errors close to the edit sizes, so they are graded but not edited.
 DEFAULT_EDIT_STRUCTURES = ("PU", "CN", "NAC", "GP", "SN", "RN", "MN", "IML", "LN", "Pul", "DN")
 
-# Tolerances for grade_case. Calibrated on QSMxT runs (see docs/challenges.md, "Hidden-truth
-# cases"); every threshold is reference-free.
+# Tolerances for grade_case, set from QSMxT 12.0.0/13.2.0 iLSQR, RTS and TV on Shi subjects 1, 3, 6
+# (edited left-right errors up to 0.035 ppm, about 10-55 % of the difference; slopes 0.76-0.91;
+# focal ratios 0.89-1.03). Every threshold is reference-free.
 DEFAULT_TOLERANCES = {
     # left-right difference of an edited region: |error| <= abs + rel * |true|
     "contrast_abs_ppm": 0.015,
     "contrast_rel": 0.40,
     # focal source: measured contrast against the tissue 1-3 mm around it, as a fraction of the
-    # true contrast measured the same way, and the sign must match
-    "focal_ratio": [0.4, 1.4],
+    # true contrast measured the same way, and the sign must match (QSMxT iLSQR, RTS, TV: 0.89-1.03)
+    "focal_ratio": [0.6, 1.4],
     "focal_shell_mm": [1.0, 3.0],
     # slope of the demeaned region means against the truth (Theil-Sen)
     "slope": [0.6, 1.25],
