@@ -452,12 +452,8 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
     chi_before = ph.chi.copy()
     edited, edit_info = edit_regions(ph.chi, ph.mask, reg_ext, resolved, vox, halo_mm=halo_mm)
     ph.chi = np.where(ph.mask, edited, ph.chi).astype(np.float32)
-    for lab, e in resolved.items():
-        if edit_info[lab]["n_voxels"] == 0:
-            log(f"  {e['name']}: not in this subject's label map, skipped")
-            continue
-        log(f"  {e['name']}: {e['action']} {e['value']:+.4f} -> mean {edit_info[lab]['mean_before']:.4f} -> "
-            f"{edit_info[lab]['mean_after']:.4f} ppm")
+    # nothing about the edits goes to the log: it is often saved or seen by the solver; the edits,
+    # skipped regions and seed are in the answer folder (values_used.yaml, generation.json)
 
     # 2a. R2* follows the χ edits (iron raises both), with a slope fitted on this subject
     coupling = None
@@ -468,8 +464,6 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
                         slope_applied_per_ppm=round(coupling["slope_per_ppm"] * sim_B0 / float(B0), 3))
         dchi = np.where(ph.mask, ph.chi - chi_before, 0.0)
         ph.R2star = np.maximum(ph.R2star + coupling["slope_applied_per_ppm"] * dchi, 1.0).astype(np.float32)
-        log(f"  R2* coupling: {coupling['slope_applied_per_ppm']:.1f} 1/s per ppm "
-            f"(fit over {coupling['n_regions']} regions, r {coupling['pearson_r']:.2f})")
 
     # 2b. focal sources, away from the brain edge and from the labelled regions
     focal = {}
@@ -493,7 +487,6 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
             focal[lab] = {"name": name, "kind": rec["kind"], "delta_ppm": delta,
                           "radius_mm": rec["radius_mm"], "center_vox_source_grid": rec["center_vox"],
                           "volume_ml": rec["volume_ml"]}
-            log(f"  {name}: {rec['kind']} radius {rec['radius_mm']:.1f} mm, Δχ {delta:+.3f} ppm")
 
     # 3. finer grid, simulation
     f = float(upsample)
@@ -621,7 +614,9 @@ def make_challenge(chi: np.ndarray, magnitude: np.ndarray, mask: np.ndarray, reg
         json.dump(gen, fh, indent=1, default=phantoms._json_default)
     if not keep_work and work_dir is None:
         shutil.rmtree(work, ignore_errors=True)
-    log(f"done in {gen['runtime_s']} s: task {task_dir}, answers {answer_dir}")
+    log(f"done in {gen['runtime_s']} s")
+    log(f"task (give to the solver): {task_dir}")
+    log(f"answers (keep back; the edits, seed and truth are here): {answer_dir}")
     return {"task_dir": task_dir, "answer_dir": answer_dir, "answer_key": key, "generation": gen}
 
 

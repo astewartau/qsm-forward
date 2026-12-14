@@ -69,6 +69,51 @@ def test_case_layout_and_answer_key(case):
     assert str(plain["seed"]) in open(os.path.join(plain["answer_dir"], "generation.json")).read()
 
 
+def _truth_strings(answer_dir, seed):
+    """Every way the hidden truth could be written: edit and focal values at the precisions a log
+    would use, the edited region names, the focal source names and the seed."""
+    import yaml
+    used = yaml.safe_load(open(os.path.join(answer_dir, "values_used.yaml")))
+    vals = [e["value"] for e in used["regions"].values()]
+    vals += [f["delta_ppm"] for f in (used.get("focal") or {}).values()]
+    out = {str(seed)}
+    for v in vals:
+        for fmt in ("{:+.4f}", "{:.4f}", "{:+.5f}", "{:.5f}"):
+            out.add(fmt.format(v))
+            out.add(fmt.format(abs(v)))
+    out |= set(used["regions"]) | set(used.get("focal") or {})
+    if used.get("r2star_per_ppm") is not None:
+        out.add(f"{used['r2star_per_ppm']:.1f}")
+    return out
+
+
+def test_case_output_does_not_reveal_the_truth(tmp_path, capfd):
+    """Neither the run's output nor the task folder may show the edits, the focal signs or the seed."""
+    chi, mag, brain, regions = _head()
+    subject = {"chi": chi, "magnitude": mag, "mask": brain, "regions": regions, "region_names": NAMES,
+               "TEs": TES, "B0": 3.0, "B0_dir": [0.0, 0.0, 1.0], "TR": 0.035, "flip_angle": 15.0,
+               "voxel_size": list(VOX), "affine": None, "noise_sigma": 3.0, "tissue_labels": None}
+    aug = {"region_offsets": {"count": 2, "size_ppm": [0.05, 0.08]},
+           "focal_sources": {"count": 1, "radius_mm": [2.5, 2.5], "size_ppm": [0.3, 0.3], "gap_mm": 1.0}}
+    capfd.readouterr()
+    c = cases.make_case(str(tmp_path / "c"), None, aug, subject=subject, source_edge_mm=4.0,
+                        source_region_gap_mm=1.5)          # default log: print
+    printed = "".join(capfd.readouterr())
+    assert c["task_dir"] in printed and c["answer_dir"] in printed
+    secrets_ = _truth_strings(c["answer_dir"], c["seed"])
+    assert secrets_ and not [t for t in secrets_ if t in printed]
+    for root, _, fs in os.walk(c["task_dir"]):
+        for f in fs:
+            assert not [t for t in secrets_ if t in f]
+            if f.endswith((".json", ".tsv", ".txt")):
+                text = open(os.path.join(root, f)).read()
+                assert not [t for t in secrets_ if t in text], f
+            else:          # NIfTI headers and extensions: no seed or plan text
+                img = nib.load(os.path.join(root, f))
+                hdr = bytes(img.header["descrip"]) + b"".join(e.get_content() for e in img.header.extensions)
+                assert not [t for t in secrets_ if t.encode() in hdr], f
+
+
 def test_grade_case_truth_passes_and_cheats_fail(case, tmp_path):
     ans = case[1]["answer_dir"]        # grading from the map needs no labels in the task
     img = nib.load(os.path.join(ans, "chi.nii.gz"))

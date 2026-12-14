@@ -211,6 +211,8 @@ with the same noise). The task has no label map unless `--with-labels` is given.
 
 **Keep the seed secret.** A short seed can be recovered by matching the noise in the air of the task images,
 and the edits follow from it. Without `--seed`, a random 128-bit seed is used and written to the answers only.
+`case` and `make` print only progress and the two output folders; the edits, focal sources and seed are
+in the answer folder (`values_used.yaml`, `generation.json`), so a saved run log is safe to share with a solver.
 
 `grade --chi-map` measures the regions in the solver's χ map with the answer labels and checks, without
 depending on the χ reference: each edited left-right difference (within 0.015 ppm + 40 % of the true
@@ -231,6 +233,7 @@ make cases MEDI can run on.
 | Sidecars or file names reveal the simulation or the edits | Sidecars keep only `EchoTime`, `MagneticFieldStrength`, `EchoNumber`, `RepetitionTime`, `FlipAngle` and `ImageType`. Files have neutral BIDS names (`sub-01`). The dataset name is "QSM task". Nothing names qsm-forward, the source subject or the values. | NIfTI headers are plain (1 mm, centred affine) |
 | Literature values, or assuming left = right | Grading uses differences, edited contrasts are deliberately asymmetric, and random draws per seed make the values unknowable in advance | A solver that guesses symmetry still passes the unedited contrasts, so grade the edited ones |
 | A fixed edit pattern learnt across tasks | `{uniform: …}` values change with the seed | Vary the regions edited across tasks |
+| The run log | `case` and `make` print progress and the output folders only, never the edits, signs or seed | |
 | The seed | The default seed is a random 128 bits, written to the answers only | A short seed you choose can be found from the noise in the task images; keep it secret |
 | The source data are public: a solver could recognise the Shi subject (the task magnitude matches the public raw magnitude closely), download its COSMOS map and read off the unedited values | Edited regions differ from the public map by a seed-dependent amount, so the public map fails the graded checks | A solver with internet access, this simulator and the public data could simulate the unedited head and fit the ~30 region offsets to the phase difference, a small linear fit that needs no QSM. **Run solvers without internet access**, and keep the answers out of their reach |
 | Magnitude or R2* gives away χ changes | Edited nuclei get the R2* change their χ change implies, with a slope fitted on the subject | The fitted slope is one number for all nuclei, so an expert comparing R2* and χ nucleus by nucleus could notice small inconsistencies |
