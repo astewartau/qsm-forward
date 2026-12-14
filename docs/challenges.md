@@ -216,9 +216,13 @@ and the edits follow from it. Without `--seed`, a random 128-bit seed is used an
 depending on the χ reference: each edited left-right difference (within 0.015 ppm + 40 % of the true
 difference), each spot's contrast against the tissue 1-3 mm around it (right sign, 0.6-1.4 times the true
 value) and the slope of the demeaned region means against the truth (0.6-1.25, which catches maps on the
-wrong scale). A missing region fails. QSMxT 12.0.0 and 13.2.0 (iLSQR, RTS, TV, defaults otherwise) passed every
-check on three cases (Shi subjects 1, 3, 6); the public COSMOS map, the reference values and maps on the wrong
-scale or sign passed at most 3 of 9-11 checks.
+wrong scale). A missing region fails. QSMxT 12.0.0 with iLSQR, RTS, TV, MEDI or NeXtQSM (defaults
+otherwise; 21 runs on 5 cases from Shi subjects 1, 3 and 6) passed every check: edited left-right errors up to
+0.044 ppm, focal ratios 0.70-1.08, slopes 0.74-0.96. The slope band also agrees with QSM-CI's deep grey matter
+linearity on its own simulated head (47 of 50 dipole inversions within |1 − slope| ≤ 0.4). The public COSMOS
+map, the reference values and maps on the wrong scale or sign passed at most 3 of 9-11 checks. MEDI in
+QSMxT needs evenly spaced echoes, which the Shi protocol does not have: use `--TEs` with even spacing to
+make cases MEDI can run on.
 
 ## What could still let a solver cheat
 
