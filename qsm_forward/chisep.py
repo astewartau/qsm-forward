@@ -92,7 +92,8 @@ as the LUTs' iron spheres with the sign flipped, multiplied onto the tissue's ow
 R2' thus emerges from the simulated signal (long-TE limit 2πγB0/(9√3) = 323.5 Hz/ppm at 3 T, which
 the formula R2' uses for the calcification's share).
 
-Texture split (``texture_split``; off in every preset until a default is chosen): Ridani's table
+Texture split (``texture_split``; on in qsm-forward's own presets, off in the Ridani presets, which
+stay as published): Ridani's table
 gives χ+ and χ- each the full R1 coefficient of the 2019 total-χ model in every label, and the full
 R2* coefficient in labels 4-7 and 9-11, so χ+ + χ- carries twice the 2019 R1/R2* texture there
 (and no R1 texture in the putamen, whose χ- copy has its sign flipped). With the option, each term
@@ -243,13 +244,13 @@ _RIDANI = dict(dr_model="scaled", noiseless=True, se=False, r2=True, voxel=0.0, 
 _RIDANI_3T = dict(b0=3.0, tes_ms=(3, 7, 11, 15, 19, 23), **_RIDANI)
 # Co-located linear phantoms: 3 T, 1 mm, six echoes 5-30 ms, matched spin echo, peak SNR 100, the
 # shipped R2' fitted from the signals. Only the relaxivity (so R2' and the magnitude) differs.
-_LINEAR_3T = dict(b0=3.0, tes_ms=(5, 10, 15, 20, 25, 30), se_tes_ms=(10, 30, 50, 70), voxel=1.0,
+_LINEAR_3T = dict(texture_split=True, b0=3.0, tes_ms=(5, 10, 15, 20, 25, 30), se_tes_ms=(10, 30, 50, 70), voxel=1.0,
                   anisotropic=True, relaxation="linear", r2prime_source="fitted", peak_snr=100.0,
                   se=True, r2=True)
 
 # Mesoscopic and sphere phantoms: 1 mm, peak SNR 100, matched spin echo, R2' fitted from the
 # signals, isotropic χ- input (the orientation dependence comes out of the signal model).
-_MESO = dict(voxel=1.0, anisotropic=False, relaxation="linear", r2prime_source="fitted",
+_MESO = dict(texture_split=True, voxel=1.0, anisotropic=False, relaxation="linear", r2prime_source="fitted",
              peak_snr=100.0, se=True, r2=True, se_tes_ms=(10, 30, 50, 70))
 # Chen et al. 2021's in vivo 3 T protocol: 16 echoes 2.7:2.9:46.2 ms, TR 59.3 ms
 _CHEN_3T = dict(b0=3.0, tes_ms=tuple(round(2.7 + 2.9 * i, 1) for i in range(16)), tr=0.0593)
@@ -264,7 +265,7 @@ PRESETS = {
                                     description="Ridani et al. 2026, 7 T, anisotropic WM"),
     # 7 T, 8 echoes, hollow-cylinder white matter, matched spin echo, SNR 100 (QSM-CI chisep-mc).
     "chisep-mc": ChisepConfig(b0=7.0, tes_ms=(3, 9, 15, 21, 27, 33, 39, 45), dr_model="fixed",
-                              dr_fixed=320.0, signal_model="hollow-cylinder",
+                              dr_fixed=320.0, signal_model="hollow-cylinder", texture_split=True,
                               description="7 T multicompartment (hollow-cylinder white matter)"),
     # Co-located linear model, one preset per relaxivity in use.
     "linear-3t-dr142": ChisepConfig(dr=dr_toolbox(3.0), **_LINEAR_3T,
