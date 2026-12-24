@@ -292,6 +292,7 @@ class TestFileOutputIntegration:
 import numpy as np
 import nibabel as nib
 import json
+import scipy.ndimage
 
 
 class TestGenerateT2Map:
@@ -1438,3 +1439,85 @@ class TestChisepPresets:
             main()
         cfg = gen.call_args.args[2]
         assert cfg.signal_model == "hollow-cylinder" and cfg.r2prime_source == "fitted"
+
+
+class TestTextureSplit:
+    """The texture split (#29): χ+ + χ- gets the 2019 total-χ R1 / R2* coefficients."""
+
+    # Marques et al. 2021 head (paramaters.mat): R12chi, R2star2chi for labels 1-11
+    MARQUES_2019 = {
+        1: (-0.01193, 0.001118), 2: (-0.02568, 0.0008428), 3: (-0.02486, 0.001852),
+        4: (-0.04438, 0.00178), 5: (-0.06389, 0.001708), 6: (-0.07504, 0.001491),
+        7: (-0.08618, 0.001275), 8: (-0.07756, 0.001147), 9: (-0.0948, 0.001402),
+        10: (-0.006362, 6.671e-05), 11: (-0.05822, 4.701e-05),
+    }
+
+    def test_published_table_doubles_the_texture(self):
+        for k, (r1, r2s) in self.MARQUES_2019.items():
+            cp, cn, r1p, r2p, r1n, r2n = qsm_forward.CHISEP_TISSUE_PARAMS[k]
+            assert r1p + r1n == pytest.approx(0.0 if k == 3 else 2 * r1, abs=1e-3), k
+            assert r2p + r2n == pytest.approx(r2s if k in (1, 2, 3, 8) else 2 * r2s, abs=6e-5), k
+
+    def test_split_sum_has_the_2019_coefficients(self):
+        split = qsm_forward.chisep_tissue_params(texture_split=True)
+        for k, (r1, r2s) in self.MARQUES_2019.items():
+            cp, cn, r1p, r2p, r1n, r2n = split[k]
+            # to the rounding of Ridani's table (WM R1 -0.078, putamen R2* 0.0019)
+            assert r1p + r1n == pytest.approx(r1, abs=5e-4), k
+            assert r2p + r2n == pytest.approx(r2s, abs=6e-5), k
+            # each component the same sign as the 2019 term, in proportion to its base χ
+            wpos = abs(cp) / (abs(cp) + abs(cn))
+            if r1p and r1n:
+                assert r1p / (r1p + r1n) == pytest.approx(wpos), k
+
+    def test_split_keeps_bases_and_single_component_terms(self):
+        pub = qsm_forward.CHISEP_TISSUE_PARAMS
+        split = qsm_forward.split_texture_coefficients(pub)
+        for k in pub:
+            assert split[k][:2] == pub[k][:2]
+        for k in (1, 2, 3):   # R2* in χ+ only
+            assert split[k][3] == pub[k][3] and split[k][5] == 0.0
+        assert split[8][3] == 0.0 and split[8][5] == pub[8][5]   # WM R2* in χ- only
+        assert split[11][4] == 0.0 and split[11][2] == pub[11][2]  # blood: χ- base 0
+        assert split[16] == pub[16]
+        assert qsm_forward.chisep_tissue_params(True, True)[16] == (0.0, -3.3, 0.0, 0.0, 0.0, 0.0)
+
+    def test_option_off_is_the_published_table(self):
+        from qsm_forward import chisep
+        assert qsm_forward.chisep_tissue_params() == qsm_forward.CHISEP_TISSUE_PARAMS
+        assert qsm_forward.chisep_tissue_params(texture_split=False) == qsm_forward.CHISEP_TISSUE_PARAMS
+        assert not any(cfg.texture_split for cfg in chisep.PRESETS.values())
+
+    def test_split_maps_sum_to_the_total_chi_model(self):
+        """Where both terms are split, χ+ and χ- are fixed fractions of one texture, so (before the
+        sign clip) χ+ + χ- is exactly the single total-χ build with the summed coefficients."""
+        rng = np.random.default_rng(1)
+        n = 24
+        seg = np.zeros((n, n, n))
+        seg[2:11, 2:22, 2:22] = 7     # thalamus: R1 and R2* both split
+        seg[13:22, 2:22, 2:22] = 9    # GM
+        smooth = lambda: scipy.ndimage.gaussian_filter(rng.standard_normal((n, n, n)), 1.5)
+        R1 = np.where(seg > 0, 0.7 + 0.3 * smooth(), 0.3)
+        R2s = np.where(seg > 0, 30 + 20 * smooth(), 10.0)
+        field, hg, mask = 0.01 * smooth(), np.zeros(seg.shape), (seg > 0).astype(float)
+        split = qsm_forward.chisep_tissue_params(texture_split=True)
+        total = {k: (v[0] + v[1], 0.0, v[2] + v[4], v[3] + v[5], 0.0, 0.0) for k, v in split.items()}
+        cp, cn = qsm_forward.generate_chisep_maps(seg, mask, R1, R2s, field, hg, tissue_params=split, enforce_sign=False)
+        ref, _ = qsm_forward.generate_chisep_maps(seg, mask, R1, R2s, field, hg, tissue_params=total, enforce_sign=False)
+        np.testing.assert_allclose(cp + cn, ref, atol=1e-6)
+        pub_p, pub_n = qsm_forward.generate_chisep_maps(seg, mask, R1, R2s, field, hg, enforce_sign=False)
+        # the published table gives GM twice the texture (the base-only build removed)
+        flat = {k: (v[0], v[1], 0.0, 0.0, 0.0, 0.0) for k, v in split.items()}
+        flat_p, flat_n = qsm_forward.generate_chisep_maps(seg, mask, R1, R2s, field, hg, tissue_params=flat, enforce_sign=False)
+        inside = seg == 9
+        tex = lambda p, q: np.std((p + q - flat_p - flat_n)[inside])
+        assert tex(pub_p, pub_n) == pytest.approx(2 * tex(cp, cn), rel=1e-4)
+
+    def test_config_and_cli_reach_the_tissue_params(self):
+        from qsm_forward import chisep
+        assert chisep.preset("ridani-3t-aniso", texture_split=True).texture_split
+        with patch.object(chisep, "generate_chisep_bids", return_value={}) as gen, \
+                patch.object(sys, "argv", ["qsm-forward", "chi-sep", "data", "bids", "--preset", "ridani-3t-aniso",
+                                           "--texture-split"]):
+            main()
+        assert gen.call_args.args[2].texture_split

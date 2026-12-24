@@ -163,6 +163,9 @@ def main():
     chisep_parser.add_argument('--degrade', nargs='+', default=None, choices=list(degrade.LEVELS), metavar='LEVEL',
                                help="With --preset: also write these degraded-input levels next to the ground truth "
                                     "(qsm_forward.degrade; overrides the preset's degrade_levels)")
+    chisep_parser.add_argument('--texture-split', action='store_true',
+                               help='With --preset: split the R1/R2* texture between chi+ and chi- so their sum has the '
+                                    '2019 total-chi texture (a deviation from Ridani et al.\'s table; see qsm_forward.chisep)')
     chisep_parser.add_argument('--wm-rois', default=None,
                                help='With --preset: white-matter label atlas on the native grid (e.g. Ridani WM_fibers_seg.nii.gz) '
                                     'to resample into the derivatives')
@@ -182,6 +185,8 @@ def main():
         overrides = {} if args.r2prime_source is None else {"r2prime_source": args.r2prime_source}
         if args.degrade is not None:
             overrides["degrade_levels"] = tuple(args.degrade)
+        if args.texture_split:
+            overrides["texture_split"] = True
         written = chisep.generate_chisep_bids(args.data, args.bids, chisep.preset(args.preset, **overrides),
                                               subject=args.subject, wm_rois=args.wm_rois)
         for k, v in written.items():

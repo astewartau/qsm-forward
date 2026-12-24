@@ -102,13 +102,47 @@ CALCIFICATION_LABEL = 16
 CALCIFICATION_CHI_PPM = -3.3
 
 
-def chisep_tissue_params(calcification=False):
+# Texture split (R1 / R2* modulation). Ridani's table takes each tissue's R1 and R2* coefficients from
+# the 2019 total-chi model (Marques et al. 2021, paramaters.mat R12chi / R2star2chi) and, for R1 in
+# every label and for R2* in labels 4-7 and 9-11, gives chi+ and chi- each the full coefficient
+# (the putamen's chi- R1 copy has its sign flipped). Their PhantomCreationFunction.m builds chi+ and
+# chi- with these values, so chi+ + chi- carries twice the 2019 texture term there (none for the
+# putamen's R1). Where one component alone holds a term (R2* in chi+ for labels 1-3, in chi- for
+# white matter), the sum already equals the 2019 term. CHISEP_TISSUE_PARAMS keeps the table as
+# published. The texture split is a documented DEVIATION from it: wherever both components carry a
+# term, the chi+ copy (which has the 2019 value and sign in every label) is split between chi+ and
+# chi- by each component's share of the tissue's base susceptibility, |chi+| / (|chi+| + |chi-|) and
+# |chi-| / (|chi+| + |chi-|). The sum then has the 2019 coefficient for both terms in every label, and
+# each component's texture is the same fraction of its base value, so the smaller component gets the
+# smaller swing (fewer voxels past zero for enforce_sign to clip). Terms held by one component stay
+# where Ridani put them. :func:`chisep_tissue_params` applies it; qsm_forward.chisep switches it on
+# per preset (``ChisepConfig.texture_split``) and keeps the Ridani presets as published.
+def split_texture_coefficients(params):
+    """Per-tissue chi-sep parameters with every R1 / R2* coefficient that both chi+ and chi- carry
+    replaced by the chi+ copy split by base-susceptibility share (see the comment above)."""
+    out = {}
+    for k, (chipos, chineg, r1pos, r2spos, r1neg, r2sneg) in params.items():
+        total = abs(chipos) + abs(chineg)
+        wpos = abs(chipos) / total if total > 0 else 0.5
+        if r1pos != 0 and r1neg != 0:
+            r1pos, r1neg = wpos * r1pos, (1.0 - wpos) * r1pos
+        if r2spos != 0 and r2sneg != 0:
+            r2spos, r2sneg = wpos * r2spos, (1.0 - wpos) * r2spos
+        out[k] = (chipos, chineg, r1pos, r2spos, r1neg, r2sneg)
+    return out
+
+
+def chisep_tissue_params(calcification=False, texture_split=False):
     """Per-tissue chi-sep parameters: CHISEP_TISSUE_PARAMS (Ridani et al. 2026, as published), with the
     calcification restored as a chi- source of CALCIFICATION_CHI_PPM (Marques et al. 2021, Table 1)
-    when ``calcification`` is True."""
+    when ``calcification`` is True, and the R1 / R2* coefficients split between chi+ and chi- so that
+    their sum has the 2019 total-chi coefficients (:func:`split_texture_coefficients`) when
+    ``texture_split`` is True."""
     params = dict(CHISEP_TISSUE_PARAMS)
     if calcification:
         params[CALCIFICATION_LABEL] = (0.0, CALCIFICATION_CHI_PPM, 0.0, 0.0, 0.0, 0.0)
+    if texture_split:
+        params = split_texture_coefficients(params)
     return params
 
 # -----------------------------------------------------------------------------
