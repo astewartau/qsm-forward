@@ -92,6 +92,14 @@ as the LUTs' iron spheres with the sign flipped, multiplied onto the tissue's ow
 R2' thus emerges from the simulated signal (long-TE limit 2πγB0/(9√3) = 323.5 Hz/ppm at 3 T, which
 the formula R2' uses for the calcification's share).
 
+Texture split (``texture_split``; off in every preset until a default is chosen): Ridani's table
+gives χ+ and χ- each the full R1 coefficient of the 2019 total-χ model in every label, and the full
+R2* coefficient in labels 4-7 and 9-11, so χ+ + χ- carries twice the 2019 R1/R2* texture there
+(and no R1 texture in the putamen, whose χ- copy has its sign flipped). With the option, each term
+both components carry is the 2019 coefficient split by the components' shares of the tissue's base
+susceptibility, so χ+ + χ- has the 2019 coefficients; terms held by one component stay there. A
+deviation from Ridani's table; see :func:`qsm_forward.qsm_forward.split_texture_coefficients`.
+
 The shipped R2' (``r2prime_source``):
   formula  the R2' the generator imposes (the relaxation formula above, or the hollow-cylinder
            white-matter equivalent).
@@ -181,6 +189,7 @@ class ChisepConfig:
     sphere_convention: str = "decompose"  # "spheres": "decompose" | "lorentz"
     chimap_echoes: bool = False    # "mesoscopic"/"spheres": write the per-echo χ(TE) (needs QSM.rs's STAR)
     calcification: bool = False    # restore the challenge head's calcification as a χ- source (see below)
+    texture_split: bool = False    # split the R1/R2* texture between χ+ and χ- so χ+ + χ- has the 2019 texture (see below)
     sphere_source_range: str = "in-range"  # "spheres": "in-range" | "highchi" (mesoscopic.SourceMapping)
     sphere_chi_s_max: Optional[float] = None  # "in-range": χ_s cap, ppm (None: source-phase limit at max TE)
     sphere_zeta_total_max: float = mesoscopic.ZETA_TOTAL_MAX  # "in-range": cap on ζ+ + ζ-
@@ -352,7 +361,8 @@ def build_chisep_maps(data_dir: str, config: ChisepConfig, b0_dir=(0.0, 0.0, 1.0
         v1_kw["v1"] = np.flip(nib.load(v1_path).get_fdata().astype(np.float32), axis=0).copy()
     tp = TissueParams(root_dir=data_dir, chisep_anisotropy=config.anisotropic,
                       chisep_apply_brain_mask=False,
-                      chisep_tissue_params=chisep_tissue_params(config.calcification), **v1_kw)
+                      chisep_tissue_params=chisep_tissue_params(config.calcification, config.texture_split),
+                      **v1_kw)
     chi_pos = tp.chi_pos.get_fdata().astype(np.float32)
     chi_neg = tp.chi_neg.get_fdata().astype(np.float32)
     seg = tp.seg.get_fdata()
