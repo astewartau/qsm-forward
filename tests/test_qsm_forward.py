@@ -1486,7 +1486,12 @@ class TestTextureSplit:
         from qsm_forward import chisep
         assert qsm_forward.chisep_tissue_params() == qsm_forward.CHISEP_TISSUE_PARAMS
         assert qsm_forward.chisep_tissue_params(texture_split=False) == qsm_forward.CHISEP_TISSUE_PARAMS
-        assert not any(cfg.texture_split for cfg in chisep.PRESETS.values())
+
+    def test_presets_split_except_ridani(self):
+        from qsm_forward import chisep
+        for name, cfg in chisep.PRESETS.items():
+            assert cfg.texture_split == (not name.startswith("ridani-")), name
+        assert not chisep.ChisepConfig().texture_split   # a custom configuration stays as published
 
     def test_split_maps_sum_to_the_total_chi_model(self):
         """Where both terms are split, χ+ and χ- are fixed fractions of one texture, so (before the
@@ -1521,3 +1526,8 @@ class TestTextureSplit:
                                            "--texture-split"]):
             main()
         assert gen.call_args.args[2].texture_split
+        with patch.object(chisep, "generate_chisep_bids", return_value={}) as gen, \
+                patch.object(sys, "argv", ["qsm-forward", "chi-sep", "data", "bids", "--preset", "chisep-mc",
+                                           "--no-texture-split"]):
+            main()
+        assert not gen.call_args.args[2].texture_split
